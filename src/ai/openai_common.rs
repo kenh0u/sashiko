@@ -91,8 +91,19 @@ where
 /// one would carry neither the key nor the timeout, and its 401 would
 /// point at the key.
 pub fn build_http_client(api_timeout_secs: u64) -> Result<Client> {
-    let api_key = std::env::var("OPENAI_API_KEY")
-        .or_else(|_| std::env::var("LLM_API_KEY"))
+    build_http_client_with_key(api_timeout_secs, None)
+}
+
+/// `build_http_client` with a key given by the caller; the environment is
+/// consulted only when `api_key` is `None`.
+pub fn build_http_client_with_key(api_timeout_secs: u64, api_key: Option<&str>) -> Result<Client> {
+    let api_key = api_key
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("OPENAI_API_KEY")
+                .or_else(|_| std::env::var("LLM_API_KEY"))
+                .ok()
+        })
         .unwrap_or_default();
 
     let mut headers = reqwest::header::HeaderMap::new();

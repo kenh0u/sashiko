@@ -23,7 +23,7 @@
 //! See designs/DESIGN_OPENAI_RESPONSES_TRANSPORT.md.
 
 use crate::ai::openai_common::{
-    NewAssembler, OpenAiCompatError, StreamAssembler, build_http_client, event_json,
+    NewAssembler, OpenAiCompatError, StreamAssembler, build_http_client_with_key, event_json,
     lenient_option, normalize_base_url, post_json, stream_protocol_error,
 };
 use crate::ai::sse::{Flow, SseEvent};
@@ -281,7 +281,31 @@ impl OpenAiResponsesClient {
         effort: Option<String>,
         service_tier: Option<ServiceTier>,
     ) -> Result<Self> {
-        let client = build_http_client(api_timeout_secs)?;
+        Self::with_api_key(
+            base_url,
+            model,
+            context_window_size,
+            max_tokens,
+            api_timeout_secs,
+            effort,
+            service_tier,
+            None,
+        )
+    }
+
+    /// `new` with the API key given by the caller instead of the environment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_api_key(
+        base_url: String,
+        model: String,
+        context_window_size: usize,
+        max_tokens: u32,
+        api_timeout_secs: u64,
+        effort: Option<String>,
+        service_tier: Option<ServiceTier>,
+        api_key: Option<&str>,
+    ) -> Result<Self> {
+        let client = build_http_client_with_key(api_timeout_secs, api_key)?;
         let base_url = normalize_base_url(&base_url, ENDPOINT_PATH)?;
 
         Ok(Self {

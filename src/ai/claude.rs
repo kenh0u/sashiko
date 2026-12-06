@@ -287,9 +287,39 @@ impl ClaudeClient {
         effort: Option<String>,
         client_cert: Option<&std::path::Path>,
     ) -> Result<Self> {
-        let api_key = std::env::var("ANTHROPIC_API_KEY")
-            .or_else(|_| std::env::var("ANTHROPIC_AUTH_TOKEN"))
-            .or_else(|_| std::env::var("LLM_API_KEY"))
+        Self::with_api_key(
+            model,
+            enable_caching,
+            max_tokens,
+            base_url,
+            thinking,
+            effort,
+            client_cert,
+            None,
+        )
+    }
+
+    /// `new` with the API key given by the caller; the environment is
+    /// consulted only when `api_key` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_api_key(
+        model: String,
+        enable_caching: bool,
+        max_tokens: u32,
+        base_url: String,
+        thinking: Option<String>,
+        effort: Option<String>,
+        client_cert: Option<&std::path::Path>,
+        api_key: Option<&str>,
+    ) -> Result<Self> {
+        let api_key = api_key
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("ANTHROPIC_API_KEY")
+                    .or_else(|_| std::env::var("ANTHROPIC_AUTH_TOKEN"))
+                    .or_else(|_| std::env::var("LLM_API_KEY"))
+                    .ok()
+            })
             .unwrap_or_default();
 
         let extra_headers = Self::parse_env_headers();

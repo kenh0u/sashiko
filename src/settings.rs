@@ -840,6 +840,13 @@ pub struct AiSettings {
     /// TPM throttling.
     #[serde(default)]
     pub max_tpm: Option<usize>,
+    /// API key for the HTTP providers (claude, openai, openai-compatible and
+    /// openai responses). When unset, each client reads its key from the
+    /// environment as before. Meant for embedders that build several
+    /// providers in one process; a settings file should keep using the
+    /// environment so the key never sits on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     // Provider-specific settings
     pub claude: Option<ClaudeSettings>,
     pub gemini: Option<GeminiSettings>,

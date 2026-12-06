@@ -919,6 +919,18 @@ const FLEX_MIN_TIMEOUT_SECS: u64 = 900;
 
 /// Creates an AI provider based on AI settings only.
 pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
+    create_provider_from_ai_with_key(ai, ai.api_key.as_deref())
+}
+
+/// `create_provider_from_ai` with the API key given by the caller, ahead of
+/// `ai.api_key` and of the environment. An explicit key reaches the claude,
+/// openai and openai-compatible (chat and responses) clients; every other
+/// provider reads its credentials as before.
+pub fn create_provider_from_ai_with_key(
+    ai: &AiSettings,
+    api_key: Option<&str>,
+) -> Result<Arc<dyn AiProvider>> {
+    let api_key = api_key.or(ai.api_key.as_deref());
     match ai.provider.to_lowercase().as_str() {
         "gemini" => {
             let model = ai.model.clone();
@@ -942,7 +954,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
             let effort = claude.and_then(|c| c.effort.clone());
             let client_cert = claude.and_then(|c| c.client_cert.as_deref());
             Ok(Arc::new(
-                claude::ClaudeClient::new(
+                claude::ClaudeClient::with_api_key(
                     model,
                     enable_caching,
                     max_tokens,
@@ -950,6 +962,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                     thinking,
                     effort,
                     client_cert,
+                    api_key,
                 )?
                 .with_stream(claude.is_some_and(|c| c.stream)),
             ))
@@ -1057,7 +1070,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                         openai::OpenAiCompatClient::default_base_url_for_model(&ai.model)
                     });
 
-                    let provider = openai::OpenAiCompatClient::new(
+                    let provider = openai::OpenAiCompatClient::with_api_key(
                         base_url,
                         provider_type,
                         ai.model.clone(),
@@ -1066,6 +1079,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                         ai.api_timeout_secs,
                         effort,
                         service_tier,
+                        api_key,
                     )?
                     .with_reasoning_content(compat.is_some_and(|c| c.send_reasoning_content))
                     .with_empty_tool_call_content(
@@ -1116,7 +1130,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                         .unwrap_or_else(openai_responses::OpenAiResponsesClient::default_base_url);
 
                     Ok(Arc::new(
-                        openai_responses::OpenAiResponsesClient::new(
+                        openai_responses::OpenAiResponsesClient::with_api_key(
                             base_url,
                             ai.model.clone(),
                             context_window,
@@ -1124,6 +1138,7 @@ pub fn create_provider_from_ai(ai: &AiSettings) -> Result<Arc<dyn AiProvider>> {
                             ai.api_timeout_secs,
                             effort,
                             service_tier,
+                            api_key,
                         )?
                         .with_stream(compat.is_some_and(|c| c.stream)),
                     ))
@@ -1332,6 +1347,9 @@ pub mod session;
 pub mod sse;
 #[cfg(test)]
 pub(crate) mod test_http;
+
+#[cfg(test)]
+mod api_key_tests;
 pub mod token_budget;
 pub mod truncator;
 #[cfg(feature = "server")]

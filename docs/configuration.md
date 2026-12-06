@@ -700,6 +700,16 @@ Email-only edits (`read`, `read_write`, `exclude_emails`, `replace_emails`)
 take effect immediately in memory with no database walk; when path rules change,
 startup reconciles stored access rows across existing bugs and patchsets.
 
+## API key in settings
+
+The HTTP providers (`claude`, `openai` and `openai-compatible`, chat and
+responses) take an optional `api_key` under `[ai]`. It outranks the
+environment variables below; leave it unset to keep reading the key from the
+environment, which is what a settings file on disk should do. The field
+exists for embedders that build several providers with different keys in one
+process (`sashiko::ai::create_provider_from_ai_with_key`), where the
+process-wide environment cannot tell the providers apart.
+
 ## Environment variables
 
 | Variable | Description |
