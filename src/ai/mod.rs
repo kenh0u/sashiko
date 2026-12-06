@@ -708,11 +708,107 @@ pub struct CacheStats {
 /// A boxed closure that wraps an [`AiProvider`] inside another decorator.
 pub type AiProviderDecorator = Box<dyn FnOnce(Arc<dyn AiProvider>) -> Arc<dyn AiProvider> + Send>;
 
+/// One piece of a reply as it arrives, for a caller that shows the answer
+/// while it is being written.  The same reply still comes back whole as
+/// the [`AiResponse`] `generate_content_stream` returns, so a caller that
+/// only records deltas and one that only reads the response both see
+/// everything.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AiDelta {
+    /// A fragment of the model's reasoning.
+    Thought { text: String },
+    /// The signature authenticating the reasoning so far.
+    ThoughtSignature { signature: String },
+    /// A fragment of the answer text.
+    Text { text: String },
+    /// A tool call began: its id and name are known, its arguments are
+    /// still to arrive as [`AiDelta::ToolCallDelta`]s.
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    /// A fragment of a tool call's arguments, as JSON text.
+    ToolCallDelta { index: usize, arguments: String },
+    /// The tool call at `index` will receive no more argument fragments.
+    ToolCallStop { index: usize },
+}
+
+/// Receives the deltas of one streamed reply, in order.
+pub type DeltaSink<'a> = &'a (dyn Fn(AiDelta) + Send + Sync);
+
+/// What a stream call reports about how the reply was delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Deltas were handed to the sink as they arrived.
+    Streamed,
+    /// The provider answered with one document; the sink saw the reply
+    /// as a burst after it was complete.
+    Whole,
+}
+
+/// The deltas of a complete reply, in the order a stream would have
+/// carried them.  Shared by the default `generate_content_stream` and by
+/// providers whose reply was a document rather than an event stream.
+pub fn deltas_of(response: &AiResponse) -> Vec<AiDelta> {
+    let mut out = Vec::new();
+    if let Some(thought) = response.thought.as_deref().filter(|t| !t.is_empty()) {
+        out.push(AiDelta::Thought {
+            text: thought.to_owned(),
+        });
+    }
+    if let Some(signature) = response
+        .thought_signature
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        out.push(AiDelta::ThoughtSignature {
+            signature: signature.to_owned(),
+        });
+    }
+    if let Some(text) = response.content.as_deref().filter(|t| !t.is_empty()) {
+        out.push(AiDelta::Text {
+            text: text.to_owned(),
+        });
+    }
+    for (index, call) in response.tool_calls.iter().flatten().enumerate() {
+        out.push(AiDelta::ToolCallStart {
+            index,
+            id: call.id.clone(),
+            name: call.function_name.clone(),
+        });
+        out.push(AiDelta::ToolCallDelta {
+            index,
+            arguments: call.arguments.to_string(),
+        });
+        out.push(AiDelta::ToolCallStop { index });
+    }
+    out
+}
+
 /// Trait defining the standard interface for all AI providers in Sashiko.
 #[async_trait]
 pub trait AiProvider: Send + Sync {
     /// Generates content based on the provided request.
     async fn generate_content(&self, request: AiRequest) -> Result<AiResponse>;
+
+    /// `generate_content` that also hands each piece of the reply to
+    /// `on_delta` as it arrives, and returns the complete reply with how
+    /// it was delivered.  A provider that streams overrides this; the
+    /// default asks for the whole reply and then shows it to the sink, so
+    /// a caller gets the same deltas either way and only the timing
+    /// differs.
+    async fn generate_content_stream(
+        &self,
+        request: AiRequest,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<(AiResponse, Delivery)> {
+        let response = self.generate_content(request).await?;
+        for delta in deltas_of(&response) {
+            on_delta(delta);
+        }
+        Ok((response, Delivery::Whole))
+    }
 
     /// If this provider is a `CachingAiProvider`, wraps its inner provider with
     /// `decorator` while keeping `CachingAiProvider` on the outside.

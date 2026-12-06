@@ -710,6 +710,23 @@ exists for embedders that build several providers with different keys in one
 process (`sashiko::ai::create_provider_from_ai_with_key`), where the
 process-wide environment cannot tell the providers apart.
 
+## Streaming for embedders
+
+`AiProvider::generate_content` returns a whole reply. An embedder that shows
+the answer while it is being written calls `generate_content_stream` with a
+sink instead: the `claude` and `openai` / `openai-compatible` (chat) clients
+ask for an event stream whatever `[ai.claude].stream` says and hand each
+piece to the sink as it arrives (`AiDelta::Thought`, `Text`, `ToolCallStart`,
+`ToolCallDelta`, `ToolCallStop`), then return the complete reply as before,
+tagged `Delivery::Streamed`. The request and the returned reply are the same
+ones `generate_content` produces; only the timing of the sink differs.
+
+Every other provider uses the trait default, which makes the plain call and
+then shows the finished reply to the sink in one burst, tagged
+`Delivery::Whole`. An endpoint that answers a stream request with a document
+gets the same treatment. A caller therefore gets the same deltas either way
+and can show a "not streaming" state from the tag rather than from a timeout.
+
 ## Environment variables
 
 | Variable | Description |

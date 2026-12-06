@@ -35,6 +35,7 @@
 //! deltas applied, so a block type the parser does not model reaches it
 //! unchanged and fails or passes exactly as in a non-streamed reply.
 
+use crate::ai::AiDelta;
 use crate::ai::claude::loggable_body;
 use crate::ai::sse::{Flow, SseEvent};
 use serde_json::{Map, Value};
@@ -367,7 +368,7 @@ fn append_to(
 }
 
 impl OpenBlock {
-    fn block_type(&self) -> &str {
+    pub(crate) fn block_type(&self) -> &str {
         self.block
             .get("type")
             .and_then(Value::as_str)
@@ -472,7 +473,8 @@ impl Partial {
     }
 }
 
-/// Drives `step` over a stream, logging each transition.
+/// Drives `step` over a stream, logging each transition, and reports
+/// what each event added to the message as it does.
 #[derive(Debug)]
 pub struct MessageStream {
     /// None only after a transition failed, when the stream is abandoned.
@@ -492,7 +494,14 @@ impl MessageStream {
         Self::default()
     }
 
-    pub fn on_event(&mut self, event: SseEvent) -> Result<Flow, StreamError> {
+    /// Takes one event.  `on_delta` sees the piece of the reply this event
+    /// added, in the order the event stream carried it; an event that adds
+    /// nothing (message_start, ping, a block's stop) shows it nothing.
+    pub fn on_event_with(
+        &mut self,
+        event: SseEvent,
+        mut on_delta: impl FnMut(AiDelta),
+    ) -> Result<Flow, StreamError> {
         let event = Event::parse(&event.data)?;
         let event_name = event.name().into_owned();
         let state = self
@@ -500,6 +509,56 @@ impl MessageStream {
             .take()
             .ok_or_else(|| malformed("event after the stream failed"))?;
         let from = state.name();
+        match (&state, &event) {
+            (State::InBlock(_, open), Event::ContentBlockDelta { index, delta })
+                if *index == open.index =>
+            {
+                let block_type = open.block_type().to_owned();
+                match delta {
+                    Delta::Text(text) if block_type == "text" => {
+                        on_delta(AiDelta::Text { text: text.clone() })
+                    }
+                    Delta::Thinking(text) if block_type == "thinking" => {
+                        on_delta(AiDelta::Thought { text: text.clone() })
+                    }
+                    Delta::Signature(text) if block_type == "thinking" => {
+                        on_delta(AiDelta::ThoughtSignature {
+                            signature: text.clone(),
+                        })
+                    }
+                    Delta::InputJson(fragment) if !fragment.is_empty() => {
+                        on_delta(AiDelta::ToolCallDelta {
+                            index: *index,
+                            arguments: fragment.clone(),
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            (State::Idle(_), Event::ContentBlockStart { index, block })
+                if block.get("type").and_then(Value::as_str) == Some("tool_use") =>
+            {
+                on_delta(AiDelta::ToolCallStart {
+                    index: *index,
+                    id: block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    name: block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                })
+            }
+            (State::InBlock(_, open), Event::ContentBlockStop { index })
+                if open.block_type() == "tool_use" && *index == open.index =>
+            {
+                on_delta(AiDelta::ToolCallStop { index: *index })
+            }
+            _ => {}
+        }
         let next = step(state, event).inspect_err(|e| {
             tracing::debug!(
                 "Claude stream: {}",
@@ -513,6 +572,10 @@ impl MessageStream {
         };
         self.state = Some(next);
         Ok(flow)
+    }
+
+    pub fn on_event(&mut self, event: SseEvent) -> Result<Flow, StreamError> {
+        self.on_event_with(event, |_| {})
     }
 
     /// The state the stream is in, for the error when it ends early.

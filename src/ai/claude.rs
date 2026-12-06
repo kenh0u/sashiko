@@ -15,8 +15,8 @@
 use crate::ai::claude_stream::{MessageStream, StreamError};
 use crate::ai::sse::{ReadError, StreamEnd, is_event_stream, read_events};
 use crate::ai::{
-    AiErrorClass, AiProvider, AiRequest, AiResponse, AiRole, AiUsage, ClassifyAiError,
-    ProviderCapabilities, ToolCall, classify_status_code,
+    AiDelta, AiErrorClass, AiProvider, AiRequest, AiResponse, AiRole, AiUsage, ClassifyAiError,
+    Delivery, DeltaSink, ProviderCapabilities, ToolCall, classify_status_code, deltas_of,
 };
 use crate::utils::redact_secret;
 use anyhow::{Context, Result};
@@ -400,6 +400,21 @@ impl ClaudeClient {
     }
 
     async fn post_request(&self, body: &ClaudeRequest) -> Result<ClaudeResponse> {
+        self.post_request_with(body, None)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// `post_request` with the pieces of a streamed reply handed to
+    /// `on_delta` as they arrive, and whether the reply came as an event
+    /// stream.  `body.stream` asks for one; an endpoint may still answer
+    /// with a document, which reaches the sink nowhere here and is shown
+    /// whole by the caller.
+    async fn post_request_with(
+        &self,
+        body: &ClaudeRequest,
+        on_delta: Option<&(dyn Fn(AiDelta) + Send + Sync)>,
+    ) -> Result<(ClaudeResponse, bool)> {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             "x-api-key",
@@ -441,8 +456,9 @@ impl ClaudeClient {
         let status = res.status();
 
         if status.is_success() {
-            let body_text = if body.stream && is_event_stream(&res) {
-                collect_stream(res).await?
+            let streamed = body.stream && is_event_stream(&res);
+            let body_text = if streamed {
+                collect_stream(res, on_delta).await?
             } else {
                 res.text().await.map_err(|e| transport_error("Claude", e))?
             };
@@ -457,7 +473,7 @@ impl ClaudeClient {
                 response.usage.cache_creation_input_tokens.unwrap_or(0),
             );
 
-            Ok(response)
+            Ok((response, streamed))
         } else {
             let retry_after_duration = retry_after_header(res.headers());
 
@@ -477,9 +493,17 @@ impl ClaudeClient {
 /// that ends before message_stop lost the generation on the way and is
 /// transient, like a dropped plain body; a stream that breaks the format
 /// is fatal, like a plain body that does not parse.
-async fn collect_stream(res: reqwest::Response) -> Result<String> {
+async fn collect_stream(
+    res: reqwest::Response,
+    on_delta: Option<&(dyn Fn(AiDelta) + Send + Sync)>,
+) -> Result<String> {
     let mut stream = MessageStream::new();
-    match read_events(res, |event| stream.on_event(event)).await {
+    let mut emit = |delta: AiDelta| {
+        if let Some(on_delta) = on_delta {
+            on_delta(delta);
+        }
+    };
+    match read_events(res, |event| stream.on_event_with(event, &mut emit)).await {
         Ok(StreamEnd::Terminal) => {}
         Ok(StreamEnd::Eof) => {
             let detail = format!(
@@ -879,6 +903,36 @@ impl AiProvider for ClaudeClient {
 
         // 4. Translate response back to generic format
         translate_ai_response(&response)
+    }
+
+    /// Asks for an event stream whatever `stream` is set to, so the sink
+    /// sees the reply being written.  An endpoint that answers a stream
+    /// request with a document still works: the reply is shown whole.
+    async fn generate_content_stream(
+        &self,
+        request: AiRequest,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<(AiResponse, Delivery)> {
+        let mut claude_req = translate_ai_request(
+            &request,
+            self.enable_caching,
+            self.max_tokens,
+            self.thinking.clone(),
+            self.effort.clone(),
+        )?;
+        claude_req.model = self.model.clone();
+        claude_req.stream = true;
+        let (response, streamed) = self.post_request_with(&claude_req, Some(on_delta)).await?;
+        let response = translate_ai_response(&response)?;
+        let delivery = if streamed {
+            Delivery::Streamed
+        } else {
+            for delta in deltas_of(&response) {
+                on_delta(delta);
+            }
+            Delivery::Whole
+        };
+        Ok((response, delivery))
     }
 
     fn get_capabilities(&self) -> ProviderCapabilities {
@@ -1468,6 +1522,97 @@ mod tests {
 
     fn translated(response: Result<ClaudeResponse>) -> Value {
         serde_json::to_value(translate_ai_response(&response.unwrap()).unwrap()).unwrap()
+    }
+
+    /// `generate_content_stream` shows each piece of the reply as its event
+    /// arrives, in the stream's order, and still returns the whole reply.
+    /// Nothing is shown twice: the response the call returns carries the
+    /// same text, thought and tool calls the deltas already spelled out.
+    #[tokio::test]
+    async fn test_generate_content_stream_shows_the_reply_as_it_arrives() {
+        use crate::ai::{AiDelta, Delivery};
+        let server = test_http::serve(test_http::sse(&event_stream(STREAMED_MESSAGE))).await;
+        let client = local_client(&server.url);
+        let deltas = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_deltas = deltas.clone();
+        let (response, delivery) = tokio::time::timeout(
+            test_http::TEST_TIMEOUT,
+            client.generate_content_stream(make_request(vec![]), &move |delta: AiDelta| {
+                sink_deltas.lock().unwrap().push(delta);
+            }),
+        )
+        .await
+        .expect("request did not complete in time")
+        .unwrap();
+        server.finish().await;
+        assert_eq!(delivery, Delivery::Streamed);
+        let deltas = deltas.lock().unwrap().clone();
+        assert_eq!(
+            deltas,
+            vec![
+                AiDelta::Thought {
+                    text: "Let me ".into()
+                },
+                AiDelta::Thought {
+                    text: "look.".into()
+                },
+                AiDelta::ThoughtSignature {
+                    signature: "sig==".into()
+                },
+                AiDelta::Text {
+                    text: "Reading ".into()
+                },
+                AiDelta::Text {
+                    text: "the file.".into()
+                },
+                AiDelta::ToolCallStart {
+                    index: 2,
+                    id: "toolu_1".into(),
+                    name: "read_file".into(),
+                },
+                // An empty fragment carries nothing and is not shown.
+                AiDelta::ToolCallDelta {
+                    index: 2,
+                    arguments: "{\"path\": \"a".into()
+                },
+                AiDelta::ToolCallDelta {
+                    index: 2,
+                    arguments: ".rs\"}".into()
+                },
+                AiDelta::ToolCallStop { index: 2 },
+            ]
+        );
+        // The reply itself is what the plain request returns.
+        let plain =
+            translated(post_streamed(test_http::sse(&event_stream(STREAMED_MESSAGE))).await);
+        assert_eq!(serde_json::to_value(&response).unwrap(), plain);
+    }
+
+    /// A stream call against an endpoint that answers with a document
+    /// still shows the reply, whole, and says so.
+    #[tokio::test]
+    async fn test_generate_content_stream_on_a_document_reply_shows_it_whole() {
+        use crate::ai::{AiDelta, Delivery};
+        let document = r#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let server = test_http::serve(test_http::complete("200 OK", "", document)).await;
+        let client = local_client(&server.url);
+        let deltas = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_deltas = deltas.clone();
+        let (_, delivery) = tokio::time::timeout(
+            test_http::TEST_TIMEOUT,
+            client.generate_content_stream(make_request(vec![]), &move |delta: AiDelta| {
+                sink_deltas.lock().unwrap().push(delta);
+            }),
+        )
+        .await
+        .expect("request did not complete in time")
+        .unwrap();
+        server.finish().await;
+        assert_eq!(delivery, Delivery::Whole);
+        assert_eq!(
+            *deltas.lock().unwrap(),
+            vec![AiDelta::Text { text: "ok".into() }]
+        );
     }
 
     /// A streamed reply reaches the stage as exactly the response the

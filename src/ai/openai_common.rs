@@ -19,7 +19,7 @@
 //! bodies differ.
 
 use crate::ai::sse::{Flow, ReadError, SseEvent, StreamEnd, is_event_stream, read_events};
-use crate::ai::{AiErrorClass, ClassifyAiError, classify_status_code};
+use crate::ai::{AiDelta, AiErrorClass, ClassifyAiError, DeltaSink, classify_status_code};
 use crate::settings::ServiceTier;
 use crate::utils::redact_secret;
 use anyhow::{Context, Result};
@@ -262,7 +262,9 @@ fn is_insufficient_quota(error_text: &str) -> bool {
 /// With `stream` set, the request is expected to carry `"stream": true`,
 /// and an event-stream reply is folded back into the document a
 /// non-streamed request returns before it is decoded.  A reply that comes
-/// back as a plain document anyway is decoded as one.
+/// back as a plain document anyway is decoded as one.  Returns whether
+/// the reply was an event stream; `on_delta`, when given, sees each piece
+/// of a streamed reply as it arrives.
 pub async fn post_json<T: DeserializeOwned>(
     client: &Client,
     url: &str,
@@ -270,17 +272,20 @@ pub async fn post_json<T: DeserializeOwned>(
     body: &mut Value,
     temperature_unsupported: &AtomicBool,
     stream: Option<NewAssembler>,
-) -> Result<T, OpenAiCompatError> {
+    on_delta: Option<DeltaSink<'_>>,
+) -> Result<(T, bool), OpenAiCompatError> {
     if temperature_unsupported.load(Ordering::Relaxed) {
         strip_temperature(body);
     }
-    match post_json_once(client, url, headers, body, stream).await {
+    let nothing = |_| {};
+    let on_delta = on_delta.unwrap_or(&nothing);
+    match post_json_once(client, url, headers, body, stream, on_delta).await {
         Err(ref error) if rejects_temperature_parameter(error) && strip_temperature(body) => {
             tracing::debug!(
                 "{url} takes only the default temperature; resending without the field"
             );
             temperature_unsupported.store(true, Ordering::Relaxed);
-            post_json_once(client, url, headers, body, stream).await
+            post_json_once(client, url, headers, body, stream, on_delta).await
         }
         other => other,
     }
@@ -306,6 +311,13 @@ pub trait StreamAssembler: Send {
     /// The rebuilt document.  Called only after `on_event` returned
     /// `Flow::Done`, or the stream ended and `complete_at_eof` held.
     fn into_document(self: Box<Self>) -> Value;
+
+    /// What the last `on_event` added to the reply, for a caller watching
+    /// it being written.  Empty for an assembler whose events carry whole
+    /// documents rather than pieces.
+    fn take_deltas(&mut self) -> Vec<AiDelta> {
+        Vec::new()
+    }
 }
 
 /// Makes the assembler for one request.  A function rather than a value,
@@ -343,9 +355,17 @@ fn body_read_error(detail: &str) -> OpenAiCompatError {
 async fn collect_stream(
     res: reqwest::Response,
     new_assembler: NewAssembler,
+    on_delta: DeltaSink<'_>,
 ) -> Result<String, OpenAiCompatError> {
     let mut assembler = new_assembler();
-    match read_events(res, |event| assembler.on_event(event)).await {
+    let mut on_event = |event: SseEvent| {
+        let flow = assembler.on_event(event)?;
+        for delta in assembler.take_deltas() {
+            on_delta(delta);
+        }
+        Ok(flow)
+    };
+    match read_events(res, &mut on_event).await {
         Ok(StreamEnd::Terminal) => {}
         Ok(StreamEnd::Eof) if assembler.complete_at_eof() => {
             tracing::debug!(
@@ -385,7 +405,8 @@ async fn post_json_once<T: DeserializeOwned>(
     headers: &HeaderMap,
     body: &Value,
     stream: Option<NewAssembler>,
-) -> Result<T, OpenAiCompatError> {
+    on_delta: DeltaSink<'_>,
+) -> Result<(T, bool), OpenAiCompatError> {
     // Request headers replace default headers of the same name, so an extra
     // authorization header overrides the bearer token.
     let request = client.post(url).headers(headers.clone()).json(body);
@@ -403,17 +424,16 @@ async fn post_json_once<T: DeserializeOwned>(
 
     if res.status().is_success() {
         let status = res.status();
+        let streamed = stream.is_some() && is_event_stream(&res);
         let body_text = match stream {
-            Some(new_assembler) if is_event_stream(&res) => {
-                collect_stream(res, new_assembler).await?
-            }
+            Some(new_assembler) if streamed => collect_stream(res, new_assembler, on_delta).await?,
             _ => res
                 .text()
                 .await
                 .map_err(|e| body_read_error(&redact_secret(&e.to_string())))?,
         };
         return match serde_json::from_str::<T>(&body_text) {
-            Ok(response) => Ok(response),
+            Ok(response) => Ok((response, streamed)),
             Err(e) => {
                 tracing::error!("Failed to decode OpenAI response: {}", e);
                 Err(OpenAiCompatError::ApiError(

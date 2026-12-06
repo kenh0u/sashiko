@@ -364,8 +364,10 @@ impl OpenAiResponsesClient {
             body,
             &self.temperature_unsupported,
             stream,
+            None,
         )
-        .await?;
+        .await?
+        .0;
         let details = response.usage.output_tokens_details.as_ref();
         tracing::debug!(
             "OpenAI response received. Tokens: in={}, out={}, reasoning={}, cache_write={}, tier={}",

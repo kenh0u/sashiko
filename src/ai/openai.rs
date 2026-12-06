@@ -18,8 +18,8 @@ use crate::ai::openai_common::{
 };
 use crate::ai::sse::{Flow, SseEvent};
 use crate::ai::{
-    AiProvider, AiRequest, AiResponse, AiResponseFormat, AiRole, AiUsage, ProviderCapabilities,
-    ToolCall,
+    AiDelta, AiProvider, AiRequest, AiResponse, AiResponseFormat, AiRole, AiUsage, Delivery,
+    DeltaSink, ProviderCapabilities, ToolCall, deltas_of,
 };
 use crate::settings::ServiceTier;
 use crate::utils::redact_secret;
@@ -369,10 +369,16 @@ impl OpenAiCompatClient {
     }
 
     fn request_body(&self, request: &OpenAiRequest) -> Result<Value> {
+        self.request_body_with(request, false)
+    }
+
+    /// `request_body` that asks for an event stream when `stream` is set,
+    /// whatever the client's own setting.
+    fn request_body_with(&self, request: &OpenAiRequest, stream: bool) -> Result<Value> {
         let mut body = serde_json::to_value(request)?;
         if let Some(object) = body.as_object_mut() {
             object.extend(self.extra_body.clone());
-            if self.stream {
+            if self.stream || stream {
                 object.insert("stream".to_string(), Value::Bool(true));
                 object.insert(
                     "stream_options".to_string(),
@@ -437,26 +443,36 @@ impl OpenAiCompatClient {
         headers: &reqwest::header::HeaderMap,
         body: &mut Value,
     ) -> Result<OpenAiResponse, OpenAiCompatError> {
-        let response: OpenAiResponse = post_json(
+        self.post_request_with(headers, body, false, None)
+            .await
+            .map(|(r, _)| r)
+    }
+
+    /// `post_request` with the reply's pieces handed to `on_delta` as they
+    /// arrive.  `stream` asks for an event stream whatever the client's
+    /// setting; `request_body` adds the stream fields when it is set.
+    async fn post_request_with(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+        body: &mut Value,
+        stream: bool,
+        on_delta: Option<DeltaSink<'_>>,
+    ) -> Result<(OpenAiResponse, bool), OpenAiCompatError> {
+        let (response, streamed): (OpenAiResponse, bool) = post_json(
             &self.client,
             &self.base_url,
             headers,
             body,
             &self.temperature_unsupported,
-            self.stream.then_some(ChatStream::boxed as NewAssembler),
+            (self.stream || stream).then_some(ChatStream::boxed as NewAssembler),
+            on_delta,
         )
         .await?;
-        tracing::debug!(
-            "OpenAI response received. Tokens: in={}, out={}, tier={}",
-            response.usage.prompt_tokens,
-            response.usage.completion_tokens,
-            response.service_tier.as_deref().unwrap_or("-"),
-        );
         crate::ai::openai_common::warn_on_service_tier_mismatch(
             self.service_tier,
             response.service_tier.as_deref(),
         );
-        Ok(response)
+        Ok((response, streamed))
     }
 }
 
@@ -477,6 +493,10 @@ struct ChatStream {
     choices: std::collections::BTreeMap<u64, ChoiceDeltas>,
     usage: Option<Value>,
     service_tier: Option<Value>,
+    /// What the event being folded added, for `take_deltas`.
+    pending: Vec<AiDelta>,
+    /// How many of choice 0's tool calls have been shown as stopped.
+    tool_calls_closed: usize,
 }
 
 #[derive(Debug, Default)]
@@ -498,6 +518,16 @@ struct ToolCalls {
 }
 
 impl ToolCalls {
+    /// The position, as `slot` resolves it, of the call a wire `index`
+    /// already names.
+    fn position_of(&self, index: Option<u64>) -> usize {
+        match index {
+            Some(index) => self.by_index.get(&index).copied(),
+            None => self.calls.len().checked_sub(1),
+        }
+        .unwrap_or(0)
+    }
+
     /// The call a delta continues, or a new one.  OpenAI tags every delta
     /// with the call's `index`.  Some compatible servers leave the index
     /// out and send each call whole, and some give every call index 0, so
@@ -531,45 +561,49 @@ struct ToolCallDeltas {
     arguments: String,
 }
 
-impl ChatStream {
-    fn boxed() -> Box<dyn StreamAssembler> {
-        Box::new(Self::default())
-    }
-
-    fn on_choice(&mut self, choice: &Value) -> Result<(), OpenAiCompatError> {
-        // A server that sends one choice may leave out its index.
-        let index = match choice.get("index") {
-            None | Some(Value::Null) => 0,
-            Some(index) => index
-                .as_u64()
-                .ok_or_else(|| stream_protocol_error("choice index is not a number"))?,
-        };
-        let deltas = self.choices.entry(index).or_default();
-        if let Some(reason) = choice.get("finish_reason").filter(|r| !r.is_null()) {
-            deltas.finish_reason = Some(reason.clone());
+/// `append` that also shows the fragment, when the choice is the one the
+/// reply is read from, as thought or as text by the field it came under.
+fn append_shown(
+    choice: u64,
+    slot: &mut String,
+    value: Option<&Value>,
+    thought: bool,
+    shown: &mut Vec<AiDelta>,
+) -> Result<(), OpenAiCompatError> {
+    match value {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(fragment)) => {
+            if !fragment.is_empty() && choice == 0 {
+                shown.push(if thought {
+                    AiDelta::Thought {
+                        text: fragment.clone(),
+                    }
+                } else {
+                    AiDelta::Text {
+                        text: fragment.clone(),
+                    }
+                });
+            }
+            slot.push_str(fragment);
+            Ok(())
         }
-        let Some(delta) = choice.get("delta").filter(|d| !d.is_null()) else {
-            return Ok(());
-        };
-        set_once(&mut deltas.role, delta.get("role"), "role")?;
-        append(&mut deltas.content, delta.get("content"), "content")?;
-        append(
-            &mut deltas.reasoning_content,
-            delta.get("reasoning_content"),
-            "reasoning_content",
-        )?;
-        append(&mut deltas.reasoning, delta.get("reasoning"), "reasoning")?;
-        match delta.get("tool_calls") {
-            None | Some(Value::Null) => Ok(()),
-            Some(Value::Array(calls)) => calls
-                .iter()
-                .try_for_each(|call| on_tool_call(&mut deltas.tool_calls, call)),
-            Some(_) => Err(stream_protocol_error("tool_calls delta is not an array")),
-        }
+        Some(_) => Err(stream_protocol_error(format_args!(
+            "{} is not a string",
+            if thought { "reasoning" } else { "content" }
+        ))),
     }
 }
 
-fn on_tool_call(calls: &mut ToolCalls, call: &Value) -> Result<(), OpenAiCompatError> {
+/// Folds one tool-call delta into `calls`, and on the choice the reply is
+/// read from also shows it: a start once the call's id and name are both
+/// known, then each argument fragment.  The index is the call's position
+/// among the choice's calls, the order the rebuilt document lists them in.
+fn on_tool_call(
+    choice: u64,
+    calls: &mut ToolCalls,
+    call: &Value,
+    shown: &mut Vec<AiDelta>,
+) -> Result<(), OpenAiCompatError> {
     let index = match call.get("index") {
         None | Some(Value::Null) => None,
         Some(index) => Some(
@@ -582,20 +616,158 @@ fn on_tool_call(calls: &mut ToolCalls, call: &Value) -> Result<(), OpenAiCompatE
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty());
+    // The position `slot` will resolve to, taken before it folds anything
+    // in: a new call is appended at the end, an existing one is looked up.
+    let new_call = match index {
+        Some(index) => !calls.by_index.contains_key(&index),
+        None => true,
+    };
+    let position = if new_call {
+        calls.calls.len()
+    } else {
+        calls.position_of(index)
+    };
+    let before_id = calls.slot(index, id).id.clone();
+    let before_name = calls.slot(index, id).name.clone();
     let deltas = calls.slot(index, id);
     set_once(&mut deltas.id, call.get("id"), "tool call id")?;
     set_once(&mut deltas.call_type, call.get("type"), "tool call type")?;
     if let Some(function) = call.get("function").filter(|f| !f.is_null()) {
         set_once(&mut deltas.name, function.get("name"), "tool call name")?;
-        append(
-            &mut deltas.arguments,
-            function.get("arguments"),
-            "tool call arguments",
-        )?;
+        match function.get("arguments") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(fragment)) => {
+                if !fragment.is_empty() && choice == 0 {
+                    shown.push(AiDelta::ToolCallDelta {
+                        index: position,
+                        arguments: fragment.clone(),
+                    });
+                }
+                deltas.arguments.push_str(fragment);
+            }
+            Some(_) => return Err(stream_protocol_error("tool call arguments is not a string")),
+        }
+    }
+    if choice == 0 && (before_id != deltas.id || before_name != deltas.name) {
+        if let (Some(id), Some(name)) = (deltas.id.clone(), deltas.name.clone()) {
+            shown.push(AiDelta::ToolCallStart {
+                index: position,
+                id,
+                name,
+            });
+        }
     }
     Ok(())
 }
 
+impl ChatStream {
+    /// Closes the tool calls of choice 0: a stream names no end for a
+    /// call, so the choice finishing is what says their arguments are
+    /// complete.
+    fn close_tool_calls(&mut self, shown: &mut Vec<AiDelta>) {
+        let Some(first) = self.choices.get(&0) else {
+            return;
+        };
+        for position in self.tool_calls_closed..first.tool_calls.calls.len() {
+            shown.push(AiDelta::ToolCallStop { index: position });
+        }
+        self.tool_calls_closed = first.tool_calls.calls.len();
+    }
+
+    fn boxed() -> Box<dyn StreamAssembler> {
+        Box::new(Self::default())
+    }
+
+    fn fold_event(
+        &mut self,
+        event: SseEvent,
+        shown: &mut Vec<AiDelta>,
+    ) -> Result<Flow, OpenAiCompatError> {
+        if event.data == "[DONE]" {
+            // A server that sends no finish_reason still ended the choice.
+            self.close_tool_calls(shown);
+            return Ok(Flow::Done);
+        }
+        let chunk = event_json(&event)?;
+        if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+            return Err(stream_error(error));
+        }
+        if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
+            self.usage = Some(usage.clone());
+        }
+        if let Some(tier) = chunk.get("service_tier").filter(|t| !t.is_null()) {
+            self.service_tier = Some(tier.clone());
+        }
+        match chunk.get("choices") {
+            None | Some(Value::Null) => Ok(Flow::Continue),
+            Some(Value::Array(choices)) => {
+                for choice in choices {
+                    shown.extend(self.on_choice(choice)?);
+                }
+                Ok(Flow::Continue)
+            }
+            Some(_) => Err(stream_protocol_error("choices is not an array")),
+        }
+    }
+
+    /// Folds one choice of a chunk, returning what it added to choice 0,
+    /// the one the reply is read from.
+    fn on_choice(&mut self, choice: &Value) -> Result<Vec<AiDelta>, OpenAiCompatError> {
+        let mut shown = Vec::new();
+        // A server that sends one choice may leave out its index.
+        let index = match choice.get("index") {
+            None | Some(Value::Null) => 0,
+            Some(index) => index
+                .as_u64()
+                .ok_or_else(|| stream_protocol_error("choice index is not a number"))?,
+        };
+        let finish = choice.get("finish_reason").filter(|r| !r.is_null());
+        if index == 0 && finish.is_some_and(|r| r.as_str() != Some("error")) {
+            self.close_tool_calls(&mut shown);
+        }
+        let deltas = self.choices.entry(index).or_default();
+        if let Some(reason) = finish {
+            deltas.finish_reason = Some(reason.clone());
+        }
+        let Some(delta) = choice.get("delta").filter(|d| !d.is_null()) else {
+            return Ok(shown);
+        };
+        set_once(&mut deltas.role, delta.get("role"), "role")?;
+        append_shown(
+            index,
+            &mut deltas.content,
+            delta.get("content"),
+            false,
+            &mut shown,
+        )?;
+        // A reply carries its thought under one field or the other, never
+        // both; each is kept for the rebuilt document and shown as thought.
+        append_shown(
+            index,
+            &mut deltas.reasoning_content,
+            delta.get("reasoning_content"),
+            true,
+            &mut shown,
+        )?;
+        append_shown(
+            index,
+            &mut deltas.reasoning,
+            delta.get("reasoning"),
+            true,
+            &mut shown,
+        )?;
+        match delta.get("tool_calls") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(calls)) => {
+                for call in calls {
+                    on_tool_call(index, &mut deltas.tool_calls, call, &mut shown)?;
+                }
+            }
+            Some(_) => return Err(stream_protocol_error("tool_calls delta is not an array")),
+        }
+        Ok(shown)
+    }
+}
 /// Takes a field the first chunk carrying it sets.  Some servers repeat
 /// it on every chunk, which is accepted; a different value is not, since
 /// neither can be the right one.  An empty string counts as absent: some
@@ -618,19 +790,6 @@ fn set_once(
                 Ok(())
             }
         },
-        Some(_) => Err(stream_protocol_error(format_args!(
-            "{what} is not a string"
-        ))),
-    }
-}
-
-fn append(slot: &mut String, value: Option<&Value>, what: &str) -> Result<(), OpenAiCompatError> {
-    match value {
-        None | Some(Value::Null) => Ok(()),
-        Some(Value::String(fragment)) => {
-            slot.push_str(fragment);
-            Ok(())
-        }
         Some(_) => Err(stream_protocol_error(format_args!(
             "{what} is not a string"
         ))),
@@ -709,29 +868,14 @@ impl StreamAssembler for ChatStream {
     }
 
     fn on_event(&mut self, event: SseEvent) -> Result<Flow, OpenAiCompatError> {
-        if event.data == "[DONE]" {
-            return Ok(Flow::Done);
-        }
-        let chunk = event_json(&event)?;
-        if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
-            return Err(stream_error(error));
-        }
-        if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
-            self.usage = Some(usage.clone());
-        }
-        if let Some(tier) = chunk.get("service_tier").filter(|t| !t.is_null()) {
-            self.service_tier = Some(tier.clone());
-        }
-        match chunk.get("choices") {
-            None | Some(Value::Null) => Ok(Flow::Continue),
-            Some(Value::Array(choices)) => {
-                for choice in choices {
-                    self.on_choice(choice)?;
-                }
-                Ok(Flow::Continue)
-            }
-            Some(_) => Err(stream_protocol_error("choices is not an array")),
-        }
+        let mut shown = Vec::new();
+        let flow = self.fold_event(event, &mut shown)?;
+        self.pending.extend(shown);
+        Ok(flow)
+    }
+
+    fn take_deltas(&mut self) -> Vec<AiDelta> {
+        std::mem::take(&mut self.pending)
     }
 
     fn into_document(self: Box<Self>) -> Value {
@@ -1084,6 +1228,35 @@ impl AiProvider for OpenAiCompatClient {
         translate_ai_response(resp)
     }
 
+    async fn generate_content_stream(
+        &self,
+        request: AiRequest,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<(AiResponse, Delivery)> {
+        let headers = self.request_headers(request.conversation_id)?;
+        let openai_req = self.build_request(request)?;
+        let mut resp_body = self.request_body_with(&openai_req, true)?;
+        let (resp, streamed) = self
+            .post_request_with(&headers, &mut resp_body, true, Some(on_delta))
+            .await?;
+        tracing::debug!(
+            "OpenAI response received. Tokens: in={}, out={}, tier={}",
+            resp.usage.prompt_tokens,
+            resp.usage.completion_tokens,
+            resp.service_tier.as_deref().unwrap_or("-"),
+        );
+        let response = translate_ai_response(resp)?;
+        let delivery = if streamed {
+            Delivery::Streamed
+        } else {
+            for delta in deltas_of(&response) {
+                on_delta(delta);
+            }
+            Delivery::Whole
+        };
+        Ok((response, delivery))
+    }
+
     fn get_capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             model_name: self.model.clone(),
@@ -1150,7 +1323,7 @@ impl AiProvider for OpenAiCompatClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::{AiMessage, AiTool};
+    use crate::ai::{AiDelta, AiMessage, AiTool};
     use serde_json::json;
     use std::sync::atomic::Ordering;
 
@@ -2731,6 +2904,146 @@ mod tests {
 
     async fn chat_streamed(body: String) -> Result<AiResponse> {
         chat(true, vec![(200, "text/event-stream", body)]).await.0
+    }
+
+    async fn chat_streamed_with_deltas(body: String) -> (Result<AiResponse>, bool, Vec<AiDelta>) {
+        use crate::ai::Delivery;
+        use crate::ai::openai_common::tests::serve_typed_replies;
+        let (base_url, _seen) = serve_typed_replies(vec![(200, "text/event-stream", body)]).await;
+        let client = test_client(&base_url, 4096, None);
+        let deltas = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = deltas.clone();
+        let result = tokio::time::timeout(
+            crate::ai::test_http::TEST_TIMEOUT,
+            client.generate_content_stream(sample_request(), &move |delta: AiDelta| {
+                sink.lock().unwrap().push(delta);
+            }),
+        )
+        .await
+        .expect("request did not complete in time");
+        let deltas = deltas.lock().unwrap().clone();
+        match result {
+            Ok((response, delivery)) => (Ok(response), delivery == Delivery::Streamed, deltas),
+            Err(e) => (Err(e), false, deltas),
+        }
+    }
+
+    /// `generate_content_stream` shows text, thought and each tool call as
+    /// its chunks arrive, with a call's start between its id/name and its
+    /// argument fragments, and returns the whole reply besides.
+    #[tokio::test]
+    async fn test_generate_content_stream_shows_the_reply_as_it_arrives() {
+        let chunks = [
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":"Think "}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":"once."}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"Hello"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":" there"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read_file","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":9,"total_tokens":29}}"#,
+        ];
+        let (response, streamed, deltas) = chat_streamed_with_deltas(chunk_stream(&chunks)).await;
+        assert!(streamed);
+        assert_eq!(
+            deltas,
+            vec![
+                AiDelta::Thought {
+                    text: "Think ".into()
+                },
+                AiDelta::Thought {
+                    text: "once.".into()
+                },
+                AiDelta::Text {
+                    text: "Hello".into()
+                },
+                AiDelta::Text {
+                    text: " there".into()
+                },
+                AiDelta::ToolCallStart {
+                    index: 0,
+                    id: "call_a".into(),
+                    name: "read_file".into()
+                },
+                // Empty fragments carry nothing and are not shown.
+                AiDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: "{\"path\":".into()
+                },
+                AiDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: "\"a.rs\"}".into()
+                },
+                AiDelta::ToolCallStop { index: 0 },
+            ]
+        );
+        let response = response.unwrap();
+        assert_eq!(response.content.as_deref(), Some("Hello there"));
+        assert_eq!(response.thought.as_deref(), Some("Think once."));
+        assert_eq!(response.tool_calls.as_ref().map(|c| c.len()), Some(1));
+        // ...and equals the plain reply to the same stream.
+        let plain = chat_streamed(chunk_stream(&chunks)).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            serde_json::to_value(&plain).unwrap()
+        );
+    }
+
+    /// Interleaved parallel tool calls keep their own indices, and each is
+    /// closed once when the choice finishes.
+    #[tokio::test]
+    async fn test_generate_content_stream_keeps_parallel_tool_calls_apart() {
+        let (response, _, deltas) =
+            chat_streamed_with_deltas(chunk_stream(STREAMED_TOOL_CALLS)).await;
+        let starts: Vec<_> = deltas
+            .iter()
+            .filter(|d| matches!(d, AiDelta::ToolCallStart { .. }))
+            .collect();
+        let stops: Vec<_> = deltas
+            .iter()
+            .filter(|d| matches!(d, AiDelta::ToolCallStop { .. }))
+            .collect();
+        assert_eq!(starts.len(), 2, "{deltas:?}");
+        assert_eq!(stops.len(), 2, "{deltas:?}");
+        let args: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                AiDelta::ToolCallDelta {
+                    index: 0,
+                    arguments,
+                } => Some(arguments.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(args, "{\"path\":\"a.rs\"}");
+        assert_eq!(response.unwrap().tool_calls.unwrap().len(), 2);
+    }
+
+    /// A stream call answered with a document still shows the reply, as
+    /// one burst after the fact, and says it was not streamed.
+    #[tokio::test]
+    async fn test_generate_content_stream_on_a_document_reply_shows_it_whole() {
+        use crate::ai::Delivery;
+        use crate::ai::openai_common::tests::serve_typed_replies;
+        let document = r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+        let (base_url, _seen) =
+            serve_typed_replies(vec![(200, "application/json", document.to_string())]).await;
+        let client = test_client(&base_url, 4096, None);
+        let deltas = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = deltas.clone();
+        let (_, delivery) = client
+            .generate_content_stream(sample_request(), &move |delta: AiDelta| {
+                sink.lock().unwrap().push(delta);
+            })
+            .await
+            .unwrap();
+        assert_eq!(delivery, Delivery::Whole);
+        assert_eq!(
+            *deltas.lock().unwrap(),
+            vec![AiDelta::Text { text: "ok".into() }]
+        );
     }
 
     /// A streamed reply reaches the stage as exactly the response the
