@@ -22,6 +22,7 @@
 //!
 //! See designs/DESIGN_OPENAI_RESPONSES_TRANSPORT.md.
 
+use anyhow::Context;
 use crate::ai::openai_common::{
     NewAssembler, OpenAiCompatError, StreamAssembler, build_http_client_with_key, event_json,
     lenient_option, normalize_base_url, post_json, stream_protocol_error,
@@ -268,6 +269,7 @@ pub struct OpenAiResponsesClient {
     /// Ask for an event stream, which keeps bytes flowing while the model
     /// works; see ResponsesStream.
     stream: bool,
+    extra_headers: reqwest::header::HeaderMap,
     client: Client,
 }
 
@@ -317,6 +319,7 @@ impl OpenAiResponsesClient {
             service_tier,
             temperature_unsupported: AtomicBool::new(false),
             stream: false,
+            extra_headers: reqwest::header::HeaderMap::new(),
             client,
         })
     }
@@ -325,6 +328,22 @@ impl OpenAiResponsesClient {
     pub fn with_stream(mut self, stream: bool) -> Self {
         self.stream = stream;
         self
+    }
+
+    /// Attaches caller-supplied literal HTTP headers to every request.
+    pub fn with_extra_headers(
+        mut self,
+        headers: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        use reqwest::header::{HeaderName, HeaderValue};
+        for (name, value) in headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid extra header name {name:?}"))?;
+            let header_value = HeaderValue::from_str(value)
+                .with_context(|| format!("invalid extra header value for {name:?}"))?;
+            self.extra_headers.insert(header_name, header_value);
+        }
+        Ok(self)
     }
 
     /// OpenAI is the only vendor serving this endpoint, so the default does
@@ -355,12 +374,10 @@ impl OpenAiResponsesClient {
         } else {
             None
         };
-        // No gateway-specific headers: only OpenAI's own API serves this
-        // endpoint.
         let response: ResponsesResponse = post_json(
             &self.client,
             &self.base_url,
-            &reqwest::header::HeaderMap::new(),
+            &self.extra_headers,
             body,
             &self.temperature_unsupported,
             stream,

@@ -350,6 +350,22 @@ impl ClaudeClient {
         self
     }
 
+    /// Merges caller-supplied literal HTTP headers onto every request,
+    /// overriding any same-named header from `ANTHROPIC_CUSTOM_HEADERS`.
+    pub fn with_extra_headers(
+        mut self,
+        headers: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        for (name, value) in headers {
+            reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("invalid extra header name {name:?}"))?;
+            reqwest::header::HeaderValue::from_str(value)
+                .with_context(|| format!("invalid extra header value for {name:?}"))?;
+            self.extra_headers.insert(name.clone(), value.clone());
+        }
+        Ok(self)
+    }
+
     fn client_with_cert(path: &std::path::Path) -> Result<Client> {
         let pem = std::fs::read(path)
             .with_context(|| format!("Failed to read client certificate {}", path.display()))?;

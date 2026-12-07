@@ -236,3 +236,34 @@ fn settings_key_outranks_the_environment_but_an_argument_outranks_settings() -> 
     assert_eq!(provider.get_capabilities().model_name, "m");
     Ok(())
 }
+
+#[tokio::test]
+async fn explicit_extra_headers_reach_the_wire_for_http_providers() -> Result<()> {
+    let headers = std::collections::BTreeMap::from([
+        ("x-opencode-session".to_string(), "chassis-session".to_string()),
+        ("X-Tenant".to_string(), "corp".to_string()),
+    ]);
+    for (provider, api, suffix) in [
+        ("claude", "chat", "/v1/messages"),
+        ("openai-compatible", "chat", "/v1"),
+        ("openai-compatible", "responses", "/v1"),
+    ] {
+        let (addr, heads) = capturing_server(1).await?;
+        let p = super::create_provider_from_ai_with_options(
+            &settings(provider, format!("http://{addr}{suffix}"), api),
+            Some("sk-header-test"),
+            &headers,
+        )?;
+        let _ = p.generate_content(say("hi")).await?;
+        let head = heads.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(
+            head.contains("x-opencode-session: chassis-session"),
+            "{provider}/{api}: missing x-opencode-session in {head}"
+        );
+        assert!(
+            head.contains("x-tenant: corp"),
+            "{provider}/{api}: missing x-tenant in {head}"
+        );
+    }
+    Ok(())
+}

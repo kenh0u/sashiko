@@ -1026,6 +1026,18 @@ pub fn create_provider_from_ai_with_key(
     ai: &AiSettings,
     api_key: Option<&str>,
 ) -> Result<Arc<dyn AiProvider>> {
+    create_provider_from_ai_with_options(ai, api_key, &std::collections::BTreeMap::new())
+}
+
+/// `create_provider_from_ai_with_key` with caller-supplied literal HTTP
+/// headers for the HTTP providers (claude, openai, openai-compatible chat
+/// and responses).  Meant for embedders whose per-route config carries
+/// literal headers directly rather than env-var indirection.
+pub fn create_provider_from_ai_with_options(
+    ai: &AiSettings,
+    api_key: Option<&str>,
+    extra_headers: &std::collections::BTreeMap<String, String>,
+) -> Result<Arc<dyn AiProvider>> {
     let api_key = api_key.or(ai.api_key.as_deref());
     match ai.provider.to_lowercase().as_str() {
         "gemini" => {
@@ -1049,19 +1061,21 @@ pub fn create_provider_from_ai_with_key(
             let thinking = claude.and_then(|c| c.thinking.clone());
             let effort = claude.and_then(|c| c.effort.clone());
             let client_cert = claude.and_then(|c| c.client_cert.as_deref());
-            Ok(Arc::new(
-                claude::ClaudeClient::with_api_key(
-                    model,
-                    enable_caching,
-                    max_tokens,
-                    base_url,
-                    thinking,
-                    effort,
-                    client_cert,
-                    api_key,
-                )?
-                .with_stream(claude.is_some_and(|c| c.stream)),
-            ))
+            let mut client = claude::ClaudeClient::with_api_key(
+                model,
+                enable_caching,
+                max_tokens,
+                base_url,
+                thinking,
+                effort,
+                client_cert,
+                api_key,
+            )?
+            .with_stream(claude.is_some_and(|c| c.stream));
+            if !extra_headers.is_empty() {
+                client = client.with_extra_headers(extra_headers)?;
+            }
+            Ok(Arc::new(client))
         }
         "stdio-claude" => Ok(Arc::new(claude::StdioClaudeClient::new())),
         #[cfg(feature = "bedrock")]
@@ -1192,6 +1206,11 @@ pub fn create_provider_from_ai_with_key(
                             .with_extra_body(c.extra_body.clone())?,
                         None => provider,
                     };
+                    let provider = if extra_headers.is_empty() {
+                        provider
+                    } else {
+                        provider.with_extra_headers(extra_headers)?
+                    };
 
                     Ok(Arc::new(provider))
                 }
@@ -1225,19 +1244,21 @@ pub fn create_provider_from_ai_with_key(
                         .and_then(|c| c.base_url.clone())
                         .unwrap_or_else(openai_responses::OpenAiResponsesClient::default_base_url);
 
-                    Ok(Arc::new(
-                        openai_responses::OpenAiResponsesClient::with_api_key(
-                            base_url,
-                            ai.model.clone(),
-                            context_window,
-                            max_tokens,
-                            ai.api_timeout_secs,
-                            effort,
-                            service_tier,
-                            api_key,
-                        )?
-                        .with_stream(compat.is_some_and(|c| c.stream)),
-                    ))
+                    let mut client = openai_responses::OpenAiResponsesClient::with_api_key(
+                        base_url,
+                        ai.model.clone(),
+                        context_window,
+                        max_tokens,
+                        ai.api_timeout_secs,
+                        effort,
+                        service_tier,
+                        api_key,
+                    )?
+                    .with_stream(compat.is_some_and(|c| c.stream));
+                    if !extra_headers.is_empty() {
+                        client = client.with_extra_headers(extra_headers)?;
+                    }
+                    Ok(Arc::new(client))
                 }
                 other => bail!("Unsupported openai api: {}", other),
             }
