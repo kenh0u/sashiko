@@ -518,22 +518,13 @@ struct ToolCalls {
 }
 
 impl ToolCalls {
-    /// The position, as `slot` resolves it, of the call a wire `index`
-    /// already names.
-    fn position_of(&self, index: Option<u64>) -> usize {
-        match index {
-            Some(index) => self.by_index.get(&index).copied(),
-            None => self.calls.len().checked_sub(1),
-        }
-        .unwrap_or(0)
-    }
-
-    /// The call a delta continues, or a new one.  OpenAI tags every delta
-    /// with the call's `index`.  Some compatible servers leave the index
-    /// out and send each call whole, and some give every call index 0, so
-    /// a delta naming an id other than the one its slot already has starts
-    /// a new call, and a delta without an index continues the last call.
-    fn slot(&mut self, index: Option<u64>, id: Option<&str>) -> &mut ToolCallDeltas {
+    /// The call a delta continues, or a new one, together with its position
+    /// in `calls`.  OpenAI tags every delta with the call's `index`.  Some
+    /// compatible servers leave the index out and send each call whole, and
+    /// some give every call index 0, so a delta naming an id other than the
+    /// one its slot already has starts a new call, and a delta without an
+    /// index continues the last call.
+    fn slot(&mut self, index: Option<u64>, id: Option<&str>) -> (usize, &mut ToolCallDeltas) {
         let starts_new = |call: &ToolCallDeltas| {
             id.is_some_and(|id| call.id.as_deref().is_some_and(|known| known != id))
         };
@@ -549,7 +540,7 @@ impl ToolCalls {
         if let Some(index) = index {
             self.by_index.insert(index, position);
         }
-        &mut self.calls[position]
+        (position, &mut self.calls[position])
     }
 }
 
@@ -616,44 +607,39 @@ fn on_tool_call(
         .get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty());
-    // The position `slot` will resolve to, taken before it folds anything
-    // in: a new call is appended at the end, an existing one is looked up.
-    let new_call = match index {
-        Some(index) => !calls.by_index.contains_key(&index),
-        None => true,
-    };
-    let position = if new_call {
-        calls.calls.len()
-    } else {
-        calls.position_of(index)
-    };
-    let before_id = calls.slot(index, id).id.clone();
-    let before_name = calls.slot(index, id).name.clone();
-    let deltas = calls.slot(index, id);
+    let (position, deltas) = calls.slot(index, id);
+    let before_id = deltas.id.clone();
+    let before_name = deltas.name.clone();
     set_once(&mut deltas.id, call.get("id"), "tool call id")?;
     set_once(&mut deltas.call_type, call.get("type"), "tool call type")?;
+    let mut arg_fragment: Option<&str> = None;
     if let Some(function) = call.get("function").filter(|f| !f.is_null()) {
         set_once(&mut deltas.name, function.get("name"), "tool call name")?;
         match function.get("arguments") {
             None | Some(Value::Null) => {}
             Some(Value::String(fragment)) => {
-                if !fragment.is_empty() && choice == 0 {
-                    shown.push(AiDelta::ToolCallDelta {
-                        index: position,
-                        arguments: fragment.clone(),
-                    });
-                }
+                arg_fragment = Some(fragment.as_str());
                 deltas.arguments.push_str(fragment);
             }
             Some(_) => return Err(stream_protocol_error("tool call arguments is not a string")),
         }
     }
+    // Emit ToolCallStart before any argument delta that arrived in the same
+    // chunk so a consumer indexing deltas by position sees the start first.
     if choice == 0 && (before_id != deltas.id || before_name != deltas.name) {
         if let (Some(id), Some(name)) = (deltas.id.clone(), deltas.name.clone()) {
             shown.push(AiDelta::ToolCallStart {
                 index: position,
                 id,
                 name,
+            });
+        }
+    }
+    if let Some(fragment) = arg_fragment {
+        if !fragment.is_empty() && choice == 0 {
+            shown.push(AiDelta::ToolCallDelta {
+                index: position,
+                arguments: fragment.to_owned(),
             });
         }
     }
@@ -722,48 +708,54 @@ impl ChatStream {
                 .ok_or_else(|| stream_protocol_error("choice index is not a number"))?,
         };
         let finish = choice.get("finish_reason").filter(|r| !r.is_null());
-        if index == 0 && finish.is_some_and(|r| r.as_str() != Some("error")) {
-            self.close_tool_calls(&mut shown);
-        }
-        let deltas = self.choices.entry(index).or_default();
-        if let Some(reason) = finish {
-            deltas.finish_reason = Some(reason.clone());
-        }
-        let Some(delta) = choice.get("delta").filter(|d| !d.is_null()) else {
-            return Ok(shown);
-        };
-        set_once(&mut deltas.role, delta.get("role"), "role")?;
-        append_shown(
-            index,
-            &mut deltas.content,
-            delta.get("content"),
-            false,
-            &mut shown,
-        )?;
-        // A reply carries its thought under one field or the other, never
-        // both; each is kept for the rebuilt document and shown as thought.
-        append_shown(
-            index,
-            &mut deltas.reasoning_content,
-            delta.get("reasoning_content"),
-            true,
-            &mut shown,
-        )?;
-        append_shown(
-            index,
-            &mut deltas.reasoning,
-            delta.get("reasoning"),
-            true,
-            &mut shown,
-        )?;
-        match delta.get("tool_calls") {
-            None | Some(Value::Null) => {}
-            Some(Value::Array(calls)) => {
-                for call in calls {
-                    on_tool_call(index, &mut deltas.tool_calls, call, &mut shown)?;
+        let should_close = index == 0 && finish.is_some_and(|r| r.as_str() != Some("error"));
+        {
+            let deltas = self.choices.entry(index).or_default();
+            if let Some(reason) = finish {
+                deltas.finish_reason = Some(reason.clone());
+            }
+            if let Some(delta) = choice.get("delta").filter(|d| !d.is_null()) {
+                set_once(&mut deltas.role, delta.get("role"), "role")?;
+                append_shown(
+                    index,
+                    &mut deltas.content,
+                    delta.get("content"),
+                    false,
+                    &mut shown,
+                )?;
+                // A reply carries its thought under one field or the other, never
+                // both; each is kept for the rebuilt document and shown as thought.
+                append_shown(
+                    index,
+                    &mut deltas.reasoning_content,
+                    delta.get("reasoning_content"),
+                    true,
+                    &mut shown,
+                )?;
+                append_shown(
+                    index,
+                    &mut deltas.reasoning,
+                    delta.get("reasoning"),
+                    true,
+                    &mut shown,
+                )?;
+                match delta.get("tool_calls") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Array(calls)) => {
+                        for call in calls {
+                            on_tool_call(index, &mut deltas.tool_calls, call, &mut shown)?;
+                        }
+                    }
+                    Some(_) => {
+                        return Err(stream_protocol_error("tool_calls delta is not an array"));
+                    }
                 }
             }
-            Some(_) => return Err(stream_protocol_error("tool_calls delta is not an array")),
+        }
+        // Close after folding this chunk's own delta so a tool call that
+        // arrives alongside finish_reason emits Start/Delta before Stop.
+        if should_close {
+            self.close_tool_calls(&mut shown);
         }
         Ok(shown)
     }
@@ -3407,5 +3399,75 @@ mod tests {
         let streamed = test_client("https://api.openai.com/v1", 4096, None).with_stream(true)?;
         assert_eq!(plain.cache_identity(), streamed.cache_identity());
         Ok(())
+    }
+
+    #[test]
+    fn tool_call_start_precedes_delta_and_stop_in_same_chunk() {
+        let mut stream = ChatStream::default();
+        let ev = SseEvent {
+            event: None,
+            data: r#"{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]},"finish_reason":"tool_calls"}]}"#.into(),
+        };
+        stream.on_event(ev).unwrap();
+        assert_eq!(
+            stream.take_deltas(),
+            vec![
+                AiDelta::ToolCallStart {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "read".into(),
+                },
+                AiDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: r#"{"path":"a.rs"}"#.into(),
+                },
+                AiDelta::ToolCallStop { index: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_zero_index_tool_calls_get_distinct_delta_positions() {
+        let mut stream = ChatStream::default();
+        let chunks = [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{\"a\":1}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"bash","arguments":"{\"b\":2}"}}]}}]}"#,
+            "[DONE]",
+        ];
+        let mut deltas = Vec::new();
+        for data in chunks {
+            stream
+                .on_event(SseEvent {
+                    event: None,
+                    data: data.into(),
+                })
+                .unwrap();
+            deltas.extend(stream.take_deltas());
+        }
+        assert_eq!(
+            deltas,
+            vec![
+                AiDelta::ToolCallStart {
+                    index: 0,
+                    id: "call_1".into(),
+                    name: "read".into(),
+                },
+                AiDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: r#"{"a":1}"#.into(),
+                },
+                AiDelta::ToolCallStart {
+                    index: 1,
+                    id: "call_2".into(),
+                    name: "bash".into(),
+                },
+                AiDelta::ToolCallDelta {
+                    index: 1,
+                    arguments: r#"{"b":2}"#.into(),
+                },
+                AiDelta::ToolCallStop { index: 0 },
+                AiDelta::ToolCallStop { index: 1 },
+            ]
+        );
     }
 }

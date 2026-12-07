@@ -509,36 +509,36 @@ impl MessageStream {
             .take()
             .ok_or_else(|| malformed("event after the stream failed"))?;
         let from = state.name();
-        match (&state, &event) {
+        let emitted = match (&state, &event) {
             (State::InBlock(_, open), Event::ContentBlockDelta { index, delta })
                 if *index == open.index =>
             {
-                let block_type = open.block_type().to_owned();
+                let block_type = open.block_type();
                 match delta {
                     Delta::Text(text) if block_type == "text" => {
-                        on_delta(AiDelta::Text { text: text.clone() })
+                        Some(AiDelta::Text { text: text.clone() })
                     }
                     Delta::Thinking(text) if block_type == "thinking" => {
-                        on_delta(AiDelta::Thought { text: text.clone() })
+                        Some(AiDelta::Thought { text: text.clone() })
                     }
                     Delta::Signature(text) if block_type == "thinking" => {
-                        on_delta(AiDelta::ThoughtSignature {
+                        Some(AiDelta::ThoughtSignature {
                             signature: text.clone(),
                         })
                     }
                     Delta::InputJson(fragment) if !fragment.is_empty() => {
-                        on_delta(AiDelta::ToolCallDelta {
+                        Some(AiDelta::ToolCallDelta {
                             index: *index,
                             arguments: fragment.clone(),
                         })
                     }
-                    _ => {}
+                    _ => None,
                 }
             }
             (State::Idle(_), Event::ContentBlockStart { index, block })
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") =>
             {
-                on_delta(AiDelta::ToolCallStart {
+                Some(AiDelta::ToolCallStart {
                     index: *index,
                     id: block
                         .get("id")
@@ -555,10 +555,10 @@ impl MessageStream {
             (State::InBlock(_, open), Event::ContentBlockStop { index })
                 if open.block_type() == "tool_use" && *index == open.index =>
             {
-                on_delta(AiDelta::ToolCallStop { index: *index })
+                Some(AiDelta::ToolCallStop { index: *index })
             }
-            _ => {}
-        }
+            _ => None,
+        };
         let next = step(state, event).inspect_err(|e| {
             tracing::debug!(
                 "Claude stream: {}",
@@ -571,6 +571,9 @@ impl MessageStream {
             _ => Flow::Continue,
         };
         self.state = Some(next);
+        if let Some(delta) = emitted {
+            on_delta(delta);
+        }
         Ok(flow)
     }
 
