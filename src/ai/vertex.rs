@@ -348,10 +348,11 @@ impl VertexClient {
             self.max_tokens_explicit,
             &self.max_tokens_unsupported,
         );
-        let mut gemini_req = gemini::translate_ai_request_with_options(
+        let mut gemini_req = gemini::translate_ai_request_for_model(
             request,
             self.thinking.as_deref(),
             max_tokens,
+            Some(&self.model),
         )?;
         let mut acc = match self.post_gemini_request(&gemini_req).await {
             Ok(resp) => resp,
@@ -557,6 +558,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 }],
                 tools: None,
                 temperature: None,
@@ -865,6 +867,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -900,6 +903,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,

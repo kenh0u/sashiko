@@ -29,8 +29,8 @@ use crate::ai::openai_common::{
 };
 use crate::ai::sse::{Flow, SseEvent};
 use crate::ai::{
-    AiMessage, AiProvider, AiRequest, AiResponse, AiResponseFormat, AiRole, AiTool, AiUsage,
-    ProviderCapabilities, ToolCall,
+    AiImage, AiMessage, AiProvider, AiRequest, AiResponse, AiResponseFormat, AiRole, AiTool,
+    AiUsage, ProviderCapabilities, ToolCall,
 };
 use crate::settings::ServiceTier;
 use anyhow::Result;
@@ -126,12 +126,15 @@ pub enum ResponsesContent {
 pub struct ResponsesContentPart {
     #[serde(rename = "type")]
     pub part_type: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     /// Set on a part of type "refusal", which carries the model's reason
     /// for declining in place of any text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+    /// Set on an input part of type "input_image".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,7 +150,7 @@ pub struct ResponsesFunctionCall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponsesFunctionCallOutput {
     pub call_id: String,
-    pub output: String,
+    pub output: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -534,6 +537,32 @@ fn input_message(role: &str, content: Option<String>) -> ResponsesItem {
     })
 }
 
+fn build_user_content(content: Option<String>, images: Vec<AiImage>) -> ResponsesContent {
+    if images.is_empty() {
+        return ResponsesContent::Text(content.unwrap_or_default());
+    }
+    let mut parts = Vec::new();
+    if let Some(text) = content
+        && !text.is_empty()
+    {
+        parts.push(ResponsesContentPart {
+            part_type: "input_text".to_string(),
+            text,
+            refusal: None,
+            image_url: None,
+        });
+    }
+    for img in images {
+        parts.push(ResponsesContentPart {
+            part_type: "input_image".to_string(),
+            text: String::new(),
+            refusal: None,
+            image_url: Some(format!("data:{};base64,{}", img.media_type, img.data)),
+        });
+    }
+    ResponsesContent::Parts(parts)
+}
+
 /// An assistant turn becomes several input items: the text it produced,
 /// preceded by the reasoning that led to it, then each call it made,
 /// preceded by the reasoning that led to that call.
@@ -582,7 +611,10 @@ fn translate_input(messages: Vec<AiMessage>) -> Vec<ResponsesItem> {
     for msg in messages {
         match msg.role {
             AiRole::System => input.push(input_message("system", msg.content)),
-            AiRole::User => input.push(input_message("user", msg.content)),
+            AiRole::User => input.push(ResponsesItem::Message(ResponsesMessage {
+                role: "user".to_string(),
+                content: build_user_content(msg.content, msg.images),
+            })),
             AiRole::Assistant => push_assistant_turn(
                 &mut input,
                 msg.content,
@@ -590,10 +622,30 @@ fn translate_input(messages: Vec<AiMessage>) -> Vec<ResponsesItem> {
                 msg.tool_calls,
             ),
             AiRole::Tool => {
+                let output = if msg.images.is_empty() {
+                    Value::String(msg.content.unwrap_or_default())
+                } else {
+                    let mut parts = Vec::new();
+                    if let Some(text) = msg.content
+                        && !text.is_empty()
+                    {
+                        parts.push(serde_json::json!({
+                            "type": "input_text",
+                            "text": text,
+                        }));
+                    }
+                    for img in msg.images {
+                        parts.push(serde_json::json!({
+                            "type": "input_image",
+                            "image_url": format!("data:{};base64,{}", img.media_type, img.data),
+                        }));
+                    }
+                    Value::Array(parts)
+                };
                 input.push(ResponsesItem::FunctionCallOutput(
                     ResponsesFunctionCallOutput {
                         call_id: msg.tool_call_id.unwrap_or_default(),
-                        output: msg.content.unwrap_or_default(),
+                        output,
                     },
                 ));
             }
@@ -924,6 +976,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }
     }
 
@@ -1082,6 +1135,7 @@ mod tests {
                         thought_signature: None,
                     }]),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Tool,
@@ -1090,6 +1144,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: Some("call_abc".to_string()),
+                    images: Vec::new(),
                 },
             ],
             ..sample_request()
@@ -1133,6 +1188,7 @@ mod tests {
                     thought_signature: resp.thought_signature.clone(),
                     tool_calls: resp.tool_calls.clone(),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             ..sample_request()
@@ -1188,6 +1244,7 @@ mod tests {
                     thought_signature: resp.thought_signature.clone(),
                     tool_calls: resp.tool_calls,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             ..sample_request()
@@ -1221,6 +1278,7 @@ mod tests {
                 thought_signature: Some(signature),
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             ..sample_request()
         };
@@ -1245,6 +1303,7 @@ mod tests {
                 thought_signature: Some("ErwDCrkDARFNMg9YVicQUo".to_string()),
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             ..sample_request()
         };
@@ -1271,6 +1330,7 @@ mod tests {
                 thought_signature: resp.thought_signature,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             ..sample_request()
         };
@@ -1774,5 +1834,43 @@ mod tests {
 
         let raised = test_client("https://api.openai.com/v1", "gpt-5.4", Some("high"));
         assert_ne!(responses.cache_identity(), raised.cache_identity());
+    }
+
+    #[test]
+    fn test_translate_user_and_tool_images_for_responses_api() -> Result<()> {
+        let mut req = sample_request();
+        req.messages = vec![
+            AiMessage {
+                role: AiRole::User,
+                content: Some("look".to_string()),
+                images: vec![crate::ai::AiImage {
+                    media_type: "image/png".to_string(),
+                    data: "AAAA".to_string(),
+                }],
+                ..Default::default()
+            },
+            AiMessage {
+                role: AiRole::Tool,
+                tool_call_id: Some("call_1".to_string()),
+                content: Some("read png".to_string()),
+                images: vec![crate::ai::AiImage {
+                    media_type: "image/jpeg".to_string(),
+                    data: "BBBB".to_string(),
+                }],
+                ..Default::default()
+            },
+        ];
+        let translated = translate_ai_request(req, 1024)?;
+        let json = serde_json::to_value(&translated)?;
+        let input = json["input"].as_array().unwrap();
+        assert_eq!(input[0]["type"], "message");
+        assert_eq!(input[0]["content"][0]["type"], "input_text");
+        assert_eq!(input[0]["content"][1]["type"], "input_image");
+        assert_eq!(input[0]["content"][1]["image_url"], "data:image/png;base64,AAAA");
+        assert_eq!(input[1]["type"], "function_call_output");
+        assert_eq!(input[1]["output"][0]["type"], "input_text");
+        assert_eq!(input[1]["output"][1]["type"], "input_image");
+        assert_eq!(input[1]["output"][1]["image_url"], "data:image/jpeg;base64,BBBB");
+        Ok(())
     }
 }

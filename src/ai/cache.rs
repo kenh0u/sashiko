@@ -1015,6 +1015,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             reasoning_effort: Some(ReasoningEffort::Medium),
             ..Default::default()

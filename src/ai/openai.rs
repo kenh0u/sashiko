@@ -71,11 +71,61 @@ pub struct OpenAiRequest {
     pub service_tier: Option<ServiceTier>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum OpenAiContent {
+    Text(String),
+    Parts(Vec<Value>),
+}
+
+impl Default for OpenAiContent {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+impl OpenAiContent {
+    pub fn as_deref(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            Self::Parts(_) => None,
+        }
+    }
+
+    pub fn into_text(self) -> Option<String> {
+        match self {
+            Self::Text(s) => Some(s),
+            Self::Parts(_) => None,
+        }
+    }
+
+    pub fn contains_ascii_ci(&self, needle: &str) -> bool {
+        match self {
+            Self::Text(s) => s.to_lowercase().contains(needle),
+            Self::Parts(parts) => parts.iter().any(|p| {
+                p.get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.to_lowercase().contains(needle))
+            }),
+        }
+    }
+
+    pub fn append_text(&mut self, extra: &str) {
+        match self {
+            Self::Text(s) => s.push_str(extra),
+            Self::Parts(parts) => parts.push(serde_json::json!({
+                "type": "text",
+                "text": extra.trim_start_matches('\n'),
+            })),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct OpenAiMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<OpenAiContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<OpenAiToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -962,6 +1012,59 @@ pub fn extra_headers_from_env(
         .collect()
 }
 
+pub(crate) fn build_user_content(text: Option<String>, images: Vec<crate::ai::AiImage>) -> Option<OpenAiContent> {
+    if images.is_empty() {
+        return text.map(OpenAiContent::Text);
+    }
+    let mut parts = Vec::new();
+    if let Some(t) = text
+        && !t.is_empty()
+    {
+        parts.push(serde_json::json!({ "type": "text", "text": t }));
+    }
+    for img in images {
+        let url = format!("data:{};base64,{}", img.media_type, img.data);
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": url },
+        }));
+    }
+    Some(OpenAiContent::Parts(parts))
+}
+
+pub(crate) fn build_tool_image_parts(images: Vec<crate::ai::AiImage>) -> Vec<Value> {
+    let mut parts = vec![serde_json::json!({
+        "type": "text",
+        "text": "Attached image(s) from tool result:",
+    })];
+    for img in images {
+        let url = format!("data:{};base64,{}", img.media_type, img.data);
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": url },
+        }));
+    }
+    parts
+}
+
+fn flush_tool_images(
+    messages: &mut Vec<OpenAiMessage>,
+    pending: &mut Vec<crate::ai::AiImage>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let parts = build_tool_image_parts(std::mem::take(pending));
+    messages.push(OpenAiMessage {
+        role: "user".to_string(),
+        content: Some(OpenAiContent::Parts(parts)),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+        reasoning: None,
+    });
+}
+
 fn translate_ai_request(
     request: AiRequest,
     max_tokens: u32,
@@ -973,7 +1076,7 @@ fn translate_ai_request(
     if let Some(system_text) = request.system {
         messages.push(OpenAiMessage {
             role: "system".to_string(),
-            content: Some(system_text),
+            content: Some(OpenAiContent::Text(system_text)),
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
@@ -981,12 +1084,16 @@ fn translate_ai_request(
         });
     }
 
+    let mut pending_tool_images: Vec<crate::ai::AiImage> = Vec::new();
     for msg in request.messages {
+        if !matches!(msg.role, AiRole::Tool) {
+            flush_tool_images(&mut messages, &mut pending_tool_images);
+        }
         match msg.role {
             AiRole::System => {
                 messages.push(OpenAiMessage {
                     role: "system".to_string(),
-                    content: msg.content,
+                    content: msg.content.map(OpenAiContent::Text),
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
@@ -996,7 +1103,7 @@ fn translate_ai_request(
             AiRole::User => {
                 messages.push(OpenAiMessage {
                     role: "user".to_string(),
-                    content: msg.content,
+                    content: build_user_content(msg.content, msg.images),
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
@@ -1006,7 +1113,7 @@ fn translate_ai_request(
             AiRole::Assistant => {
                 messages.push(OpenAiMessage {
                     role: "assistant".to_string(),
-                    content: msg.content,
+                    content: msg.content.map(OpenAiContent::Text),
                     tool_calls: msg.tool_calls.map(|tc| {
                         tc.into_iter()
                             .map(|t| OpenAiToolCall {
@@ -1031,15 +1138,17 @@ fn translate_ai_request(
             AiRole::Tool => {
                 messages.push(OpenAiMessage {
                     role: "tool".to_string(),
-                    content: msg.content,
+                    content: msg.content.map(OpenAiContent::Text),
                     tool_calls: None,
                     tool_call_id: msg.tool_call_id,
                     reasoning_content: None,
                     reasoning: None,
                 });
+                pending_tool_images.extend(msg.images);
             }
         }
     }
+    flush_tool_images(&mut messages, &mut pending_tool_images);
 
     let tools = request.tools.and_then(|t| {
         if t.is_empty() {
@@ -1074,13 +1183,13 @@ fn translate_ai_request(
     {
         if let Some(user_msg) = messages.iter_mut().find(|m| m.role == "user") {
             let content = user_msg.content.get_or_insert_default();
-            if !content.to_lowercase().contains("json") {
-                content.push_str("\nRespond in JSON format.");
+            if !content.contains_ascii_ci("json") {
+                content.append_text("\nRespond in JSON format.");
             }
         } else {
             messages.push(OpenAiMessage {
                 role: "user".to_string(),
-                content: Some("Respond in JSON format.".to_string()),
+                content: Some(OpenAiContent::Text("Respond in JSON format.".to_string())),
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
@@ -1144,7 +1253,7 @@ fn translate_ai_response(resp: OpenAiResponse) -> Result<AiResponse> {
         .next()
         .ok_or_else(|| anyhow::anyhow!("No choices in response"))?;
 
-    let content = choice.message.content;
+    let content = choice.message.content.and_then(|c| c.into_text());
     let thought = [choice.message.reasoning_content, choice.message.reasoning]
         .into_iter()
         .flatten()
@@ -1330,6 +1439,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: Some(0.7),
@@ -1346,10 +1456,10 @@ mod tests {
         assert_eq!(openai_req.messages[0].role, "system");
         assert_eq!(
             openai_req.messages[0].content,
-            Some("You are helpful.".to_string())
+            Some(OpenAiContent::Text("You are helpful.".to_string()))
         );
         assert_eq!(openai_req.messages[1].role, "user");
-        assert_eq!(openai_req.messages[1].content, Some("Hello!".to_string()));
+        assert_eq!(openai_req.messages[1].content, Some(OpenAiContent::Text("Hello!".to_string())));
         assert_eq!(openai_req.temperature, Some(0.7));
         assert_eq!(openai_req.max_tokens, Some(4096));
 
@@ -1368,6 +1478,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::User,
@@ -1376,6 +1487,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             tools: None,
@@ -1393,7 +1505,7 @@ mod tests {
         assert_eq!(openai_req.messages[0].role, "system");
         assert_eq!(
             openai_req.messages[0].content,
-            Some("Be concise.".to_string())
+            Some(OpenAiContent::Text("Be concise.".to_string()))
         );
         assert_eq!(openai_req.messages[1].role, "user");
 
@@ -1416,6 +1528,7 @@ mod tests {
                     thought_signature: None,
                 }]),
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -1432,7 +1545,7 @@ mod tests {
         assert_eq!(openai_req.messages[0].role, "assistant");
         assert_eq!(
             openai_req.messages[0].content,
-            Some("I'll use a tool.".to_string())
+            Some(OpenAiContent::Text("I'll use a tool.".to_string()))
         );
         let tool_calls = openai_req.messages[0].tool_calls.as_ref().unwrap();
         assert_eq!(tool_calls.len(), 1);
@@ -1459,6 +1572,7 @@ mod tests {
                     thought_signature: None,
                 }]),
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -1542,6 +1656,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: Some("call_123".to_string()),
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -1562,7 +1677,7 @@ mod tests {
         );
         assert_eq!(
             openai_req.messages[0].content,
-            Some(r#"{"result":"success"}"#.to_string())
+            Some(OpenAiContent::Text(r#"{"result":"success"}"#.to_string()))
         );
 
         Ok(())
@@ -1635,6 +1750,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Assistant,
@@ -1648,6 +1764,7 @@ mod tests {
                         thought_signature: None,
                     }]),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Tool,
@@ -1656,6 +1773,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: Some("c1".to_string()),
+                    images: Vec::new(),
                 },
             ],
             tools: Some(vec![AiTool {
@@ -1698,6 +1816,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -1719,7 +1838,7 @@ mod tests {
         assert_eq!(openai_req.messages[0].role, "user");
         assert_eq!(
             openai_req.messages[0].content,
-            Some("Score this.\nRespond in JSON format.".to_string())
+            Some(OpenAiContent::Text("Score this.\nRespond in JSON format.".to_string()))
         );
         assert_eq!(openai_req.messages.len(), 1);
 
@@ -1737,6 +1856,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -1757,7 +1877,7 @@ mod tests {
         assert_eq!(openai_req.messages.len(), 2);
         assert_eq!(
             openai_req.messages[0].content,
-            Some("You are helpful.".to_string())
+            Some(OpenAiContent::Text("You are helpful.".to_string()))
         );
 
         Ok(())
@@ -1772,6 +1892,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         };
         let translate = |messages| {
             translate_ai_request(
@@ -1798,7 +1919,7 @@ mod tests {
             next_turn.messages[0].content
         );
         assert_eq!(
-            next_turn.messages[1].content.as_deref(),
+            next_turn.messages[1].content.as_ref().and_then(|c| c.as_deref()),
             Some("Retry as JSON.")
         );
         Ok(())
@@ -1822,7 +1943,7 @@ mod tests {
         assert_eq!(translated.messages[0].role, "system");
         assert_eq!(translated.messages[1].role, "user");
         assert_eq!(
-            translated.messages[1].content.as_deref(),
+            translated.messages[1].content.as_ref().and_then(|c| c.as_deref()),
             Some("Respond in JSON format.")
         );
         Ok(())
@@ -1835,7 +1956,7 @@ mod tests {
                 index: 0,
                 message: OpenAiMessage {
                     role: "assistant".to_string(),
-                    content: Some("Hello!".to_string()),
+                    content: Some(OpenAiContent::Text("Hello!".to_string())),
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
@@ -1873,7 +1994,7 @@ mod tests {
                 index: 0,
                 message: OpenAiMessage {
                     role: "assistant".to_string(),
-                    content: Some("Hello!".to_string()),
+                    content: Some(OpenAiContent::Text("Hello!".to_string())),
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
@@ -1942,7 +2063,7 @@ mod tests {
             r#"{"choices": [{"index": 0, "finish_reason": "stop",
                  "message": {"role": "assistant", "content": "Hello!"}}]}"#,
         )?;
-        assert_eq!(resp.choices[0].message.content.as_deref(), Some("Hello!"));
+        assert_eq!(resp.choices[0].message.content.as_ref().and_then(|c| c.as_deref()), Some("Hello!"));
         assert_eq!(resp.usage.prompt_tokens, 0);
         assert_eq!(resp.usage.total_tokens, 0);
 
@@ -2030,6 +2151,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -2128,6 +2250,7 @@ mod tests {
                         thought_signature: None,
                     }]),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Assistant,
@@ -2136,6 +2259,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             tools: None,
@@ -2749,6 +2873,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -3469,5 +3594,65 @@ mod tests {
                 AiDelta::ToolCallStop { index: 1 },
             ]
         );
+    }
+
+    #[test]
+    fn test_translate_user_and_tool_images_follows_opencode_protocol() -> Result<()> {
+        let req = AiRequest {
+            system: None,
+            messages: vec![
+                AiMessage {
+                    role: AiRole::User,
+                    content: Some("inspect this".to_string()),
+                    images: vec![crate::ai::AiImage {
+                        media_type: "image/png".to_string(),
+                        data: "AAAA".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                AiMessage {
+                    role: AiRole::Assistant,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "c1".to_string(),
+                        function_name: "read".to_string(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                    }]),
+                    ..Default::default()
+                },
+                AiMessage {
+                    role: AiRole::Tool,
+                    tool_call_id: Some("c1".to_string()),
+                    content: Some("image ok".to_string()),
+                    images: vec![crate::ai::AiImage {
+                        media_type: "image/png".to_string(),
+                        data: "BBBB".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            tools: None,
+            temperature: None,
+            response_format: None,
+            context_tag: None,
+            reasoning_effort: None,
+            conversation_id: None,
+        };
+        let out = translate_ai_request(req, 4096, OpenAiProviderType::OpenAi, false)?;
+        let json = serde_json::to_value(&out)?;
+        let msgs = json["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"][0]["type"], "text");
+        assert_eq!(msgs[0]["content"][1]["type"], "image_url");
+        assert_eq!(msgs[0]["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        // role: tool must remain text-only
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["content"], "image ok");
+        // flushed as subsequent user message
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"][0]["text"], "Attached image(s) from tool result:");
+        assert_eq!(msgs[3]["content"][1]["image_url"]["url"], "data:image/png;base64,BBBB");
+        Ok(())
     }
 }

@@ -55,6 +55,10 @@ pub enum Part {
         #[serde(rename = "functionResponse")]
         function_response: FunctionResponse,
     },
+    InlineData {
+        #[serde(rename = "inlineData")]
+        inline_data: InlineData,
+    },
     ThoughtSignature {
         #[serde(rename = "thoughtSignature")]
         thought_signature: String,
@@ -74,13 +78,21 @@ pub struct FunctionCall {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct InlineData {
+    pub mime_type: String,
+    pub data: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct FunctionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub name: String,
     pub response: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
 }
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Tool {
@@ -1105,16 +1117,58 @@ pub(crate) fn translate_ai_request_with_thinking_level(
     )
 }
 
+fn routes_legacy_tool_media(model: &str) -> bool {
+    let bytes = model.as_bytes();
+    let lower = model.to_ascii_lowercase();
+    for pat in ["gemini-2.5", "gemini-2-5"] {
+        let mut start = 0;
+        while let Some(idx) = lower[start..].find(pat) {
+            let end = start + idx + pat.len();
+            if end == bytes.len() || matches!(bytes[end], b'.' | b'-') {
+                return true;
+            }
+            start += idx + pat.len();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 pub(crate) fn translate_ai_request_with_options(
     request: AiRequest,
     default_thinking_level: Option<&str>,
     max_output_tokens: Option<u32>,
 ) -> Result<GenerateContentRequest> {
+    translate_ai_request_for_model(request, default_thinking_level, max_output_tokens, None)
+}
+
+pub(crate) fn translate_ai_request_for_model(
+    request: AiRequest,
+    default_thinking_level: Option<&str>,
+    max_output_tokens: Option<u32>,
+    model: Option<&str>,
+) -> Result<GenerateContentRequest> {
+    let legacy_tool_media = model.is_some_and(routes_legacy_tool_media);
     let mut contents: Vec<Content> = Vec::new();
     let mut system_instruction = None;
     let mut call_id_to_name: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-
+    let mut pending_media: Vec<Part> = Vec::new();
+    let flush_media = |contents: &mut Vec<Content>, pending: &mut Vec<Part>| {
+        if pending.is_empty() {
+            return;
+        }
+        let mut parts = vec![Part::Text {
+            text: "Attached media from tool result:".to_string(),
+            thought_signature: None,
+            thought: false,
+        }];
+        parts.append(pending);
+        contents.push(Content {
+            role: "user".to_string(),
+            parts,
+        });
+    };
     if let Some(sys_content) = request.system {
         system_instruction = Some(Content {
             role: "user".to_string(),
@@ -1127,6 +1181,9 @@ pub(crate) fn translate_ai_request_with_options(
     }
 
     for msg in request.messages {
+        if !matches!(msg.role, AiRole::Tool) {
+            flush_media(&mut contents, &mut pending_media);
+        }
         match msg.role {
             AiRole::System => {
                 if let Some(content) = msg.content {
@@ -1144,20 +1201,41 @@ pub(crate) fn translate_ai_request_with_options(
                 }
             }
             AiRole::User => {
-                let part = Part::Text {
-                    text: msg.content.unwrap_or_default(),
-                    thought_signature: None,
-                    thought: false,
-                };
+                let mut user_parts = Vec::new();
+                if msg.images.is_empty() {
+                    user_parts.push(Part::Text {
+                        text: msg.content.unwrap_or_default(),
+                        thought_signature: None,
+                        thought: false,
+                    });
+                } else {
+                    if let Some(text) = msg.content
+                        && !text.is_empty()
+                    {
+                        user_parts.push(Part::Text {
+                            text,
+                            thought_signature: None,
+                            thought: false,
+                        });
+                    }
+                    for img in msg.images {
+                        user_parts.push(Part::InlineData {
+                            inline_data: InlineData {
+                                mime_type: img.media_type,
+                                data: img.data,
+                            },
+                        });
+                    }
+                }
                 if let Some(last) = contents.last_mut()
                     && last.role == "user"
                 {
-                    last.parts.push(part);
+                    last.parts.extend(user_parts);
                     continue;
                 }
                 contents.push(Content {
                     role: "user".to_string(),
-                    parts: vec![part],
+                    parts: user_parts,
                 });
             }
             AiRole::Assistant => {
@@ -1246,11 +1324,26 @@ pub(crate) fn translate_ai_request_with_options(
                     },
                     None => json!({}),
                 };
+                let mut response_parts = Vec::new();
+                for img in msg.images {
+                    let inline_part = Part::InlineData {
+                        inline_data: InlineData {
+                            mime_type: img.media_type,
+                            data: img.data,
+                        },
+                    };
+                    if legacy_tool_media {
+                        pending_media.push(inline_part);
+                    } else {
+                        response_parts.push(inline_part);
+                    }
+                }
                 let part = Part::FunctionResponse {
                     function_response: FunctionResponse {
                         id: resp_id,
                         name: resp_name,
                         response: response_payload,
+                        parts: response_parts,
                     },
                 };
                 if let Some(last) = contents.last_mut()
@@ -1266,6 +1359,7 @@ pub(crate) fn translate_ai_request_with_options(
             }
         }
     }
+    flush_media(&mut contents, &mut pending_media);
 
     let tools = request.tools.map(|t| {
         vec![Tool {
@@ -1442,7 +1536,7 @@ pub(crate) fn translate_ai_response(resp: GenerateContentResponse) -> Result<AiR
                     last_thought_signature = Some(thought_signature.clone());
                 }
             }
-            Part::FunctionResponse { .. } => {}
+            Part::FunctionResponse { .. } | Part::InlineData { .. } => {}
         }
     }
 
@@ -1500,8 +1594,12 @@ impl AiProvider for GeminiClient {
             self.max_tokens_explicit,
             &self.max_tokens_unsupported,
         );
-        let gen_req =
-            translate_ai_request_with_options(request, self.thinking_level.as_deref(), max_tokens)?;
+        let gen_req = translate_ai_request_for_model(
+            request,
+            self.thinking_level.as_deref(),
+            max_tokens,
+            Some(&self.model),
+        )?;
         let resp = GenAiClient::generate_content(self, gen_req).await?;
         translate_ai_response(resp)
     }
@@ -1656,6 +1754,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             response_format: Some(AiResponseFormat::Text),
@@ -2115,6 +2214,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::User,
@@ -2123,6 +2223,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             tools: None,
@@ -2173,6 +2274,7 @@ mod tests {
                     thought_signature: Some("thought_sig_abc".to_string()),
                 }]),
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -2228,6 +2330,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: Some(vec![call("call_1"), call("call_2")]),
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -2335,6 +2438,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Assistant,
@@ -2343,6 +2447,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: Some(tool_calls.clone()),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Tool,
@@ -2351,6 +2456,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: Some("call_1".to_string()),
+                    images: Vec::new(),
                 },
             ],
             tools: None,
@@ -2390,6 +2496,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: Some("call_123".to_string()),
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -2425,6 +2532,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: Some("call_plain".to_string()),
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -2462,6 +2570,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -2497,6 +2606,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Assistant,
@@ -2510,6 +2620,7 @@ mod tests {
                         thought_signature: Some("s1".to_string()),
                     }]),
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Tool,
@@ -2518,6 +2629,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: Some("c1".to_string()),
+                    images: Vec::new(),
                 },
             ],
             tools: Some(vec![AiTool {
@@ -2603,6 +2715,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: Some("call_1".to_string()),
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Tool,
@@ -2611,6 +2724,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: Some("call_2".to_string()),
+                    images: Vec::new(),
                 },
             ],
             tools: None,
@@ -2640,6 +2754,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: Some("call_1".to_string()),
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::User,
@@ -2648,6 +2763,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             tools: None,
@@ -2682,6 +2798,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Assistant,
@@ -2690,6 +2807,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::User,
@@ -2698,6 +2816,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             tools: None,
@@ -2771,6 +2890,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -2832,6 +2952,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -2963,6 +3084,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::Assistant,
@@ -2971,6 +3093,7 @@ mod tests {
                     thought_signature: text_resp.thought_signature,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
                 AiMessage {
                     role: AiRole::User,
@@ -2979,6 +3102,7 @@ mod tests {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    images: Vec::new(),
                 },
             ],
             tools: None,
@@ -3025,6 +3149,7 @@ mod tests {
                     thought_signature: Some("call_sig".to_string()),
                 }]),
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -3188,6 +3313,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -3444,6 +3570,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -3477,6 +3604,59 @@ mod tests {
             .expect_err("explicit max_tokens rejection must propagate");
         assert!(err.to_string().contains("maxOutputTokens"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_translate_tool_images_gemini3_vs_legacy_2_5() -> Result<()> {
+        let req = AiRequest {
+            system: None,
+            messages: vec![
+                AiMessage {
+                    role: AiRole::Assistant,
+                    tool_calls: Some(vec![ToolCall {
+                        id: "c1".to_string(),
+                        function_name: "read".to_string(),
+                        arguments: json!({}),
+                        thought_signature: None,
+                    }]),
+                    ..Default::default()
+                },
+                AiMessage {
+                    role: AiRole::Tool,
+                    tool_call_id: Some("c1".to_string()),
+                    content: Some("ok".to_string()),
+                    images: vec![crate::ai::AiImage {
+                        media_type: "image/png".to_string(),
+                        data: "AAAA".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            tools: None,
+            temperature: None,
+            response_format: None,
+            context_tag: None,
+            reasoning_effort: None,
+            conversation_id: None,
+        };
+        let g3 = translate_ai_request_for_model(req.clone(), None, None, Some("gemini-3-flash"))?;
+        let j3 = serde_json::to_value(&g3)?;
+        assert_eq!(j3["contents"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            j3["contents"][1]["parts"][0]["functionResponse"]["parts"][0]["inlineData"]["mimeType"],
+            "image/png"
+        );
+
+        let g25 = translate_ai_request_for_model(req, None, None, Some("gemini-2.5-pro"))?;
+        let j25 = serde_json::to_value(&g25)?;
+        assert_eq!(j25["contents"].as_array().unwrap().len(), 3);
+        assert!(j25["contents"][1]["parts"][0]["functionResponse"].get("parts").is_none());
+        assert_eq!(j25["contents"][2]["role"], "user");
+        assert_eq!(
+            j25["contents"][2]["parts"][1]["inlineData"]["data"],
+            "AAAA"
+        );
         Ok(())
     }
 }

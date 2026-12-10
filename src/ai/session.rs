@@ -252,6 +252,7 @@ impl<'a> SessionRunner<'a> {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }];
 
         let mut log_history = vec![AiMessage {
@@ -261,6 +262,7 @@ impl<'a> SessionRunner<'a> {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }];
 
         let mut turns: usize = 0;
@@ -324,6 +326,7 @@ impl<'a> SessionRunner<'a> {
                     thought_signature: None,
                     tool_calls: None,
                     tool_call_id: None,
+            images: Vec::new(),
                 };
                 history.push(final_prompt.clone());
                 log_history.push(final_prompt);
@@ -404,6 +407,7 @@ impl<'a> SessionRunner<'a> {
                                     thought_signature: None,
                                     tool_calls: None,
                                     tool_call_id: None,
+            images: Vec::new(),
                                 };
                                 history.push(msg.clone());
                                 log_history.push(msg);
@@ -463,6 +467,7 @@ impl<'a> SessionRunner<'a> {
                 thought_signature: resp.thought_signature.clone(),
                 tool_calls: resp.tool_calls.clone(),
                 tool_call_id: None,
+            images: Vec::new(),
             };
             history.push(assistant_msg.clone());
             log_history.push(assistant_msg);
@@ -505,6 +510,7 @@ impl<'a> SessionRunner<'a> {
                             thought_signature: None,
                             tool_calls: None,
                             tool_call_id: Some(call_id),
+                            images: Vec::new(),
                         };
                         history.push(tool_msg.clone());
                         log_history.push(tool_msg);
@@ -557,6 +563,7 @@ impl<'a> SessionRunner<'a> {
                         thought_signature: None,
                         tool_calls: None,
                         tool_call_id: None,
+            images: Vec::new(),
                     };
                     history.push(msg.clone());
                     log_history.push(msg);

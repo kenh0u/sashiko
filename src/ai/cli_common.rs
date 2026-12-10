@@ -844,6 +844,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }]
     }
 
@@ -904,6 +905,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         });
         request
     }
@@ -1013,6 +1015,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: Some("c1".to_string()),
+            images: Vec::new(),
         });
         let prompt = build_prompt(&make_request(messages));
         assert_eq!(prompt.matches("</tool_result>").count(), 1);
@@ -1028,6 +1031,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }]));
         assert!(code.contains("#include <system_error>\nstd::vector<users> v;\n<div>hello</div>"));
     }

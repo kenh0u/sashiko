@@ -60,12 +60,44 @@ pub enum ClaudeContent {
     },
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: ClaudeToolResultContent,
         #[serde(skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    Image {
+        source: ClaudeImageSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ClaudeImageSource {
+    #[serde(rename = "type")]
+    pub source_type: String, // "base64"
+    pub media_type: String,
+    pub data: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum ClaudeToolResultContent {
+    Text(String),
+    Blocks(Vec<ClaudeContent>),
+}
+
+impl PartialEq<str> for ClaudeToolResultContent {
+    fn eq(&self, other: &str) -> bool {
+        matches!(self, Self::Text(s) if s == other)
+    }
+}
+
+impl PartialEq<&str> for ClaudeToolResultContent {
+    fn eq(&self, other: &&str) -> bool {
+        matches!(self, Self::Text(s) if s == *other)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -668,10 +700,32 @@ pub fn translate_ai_request(
                 }
             }
             AiRole::User => {
-                let content = vec![ClaudeContent::Text {
-                    text: msg.content.clone().unwrap_or_default(),
-                    cache_control: None,
-                }];
+                let mut content = Vec::new();
+                if msg.images.is_empty() {
+                    content.push(ClaudeContent::Text {
+                        text: msg.content.clone().unwrap_or_default(),
+                        cache_control: None,
+                    });
+                } else {
+                    if let Some(text) = &msg.content
+                        && !text.is_empty()
+                    {
+                        content.push(ClaudeContent::Text {
+                            text: text.clone(),
+                            cache_control: None,
+                        });
+                    }
+                    for img in &msg.images {
+                        content.push(ClaudeContent::Image {
+                            source: ClaudeImageSource {
+                                source_type: "base64".to_string(),
+                                media_type: img.media_type.clone(),
+                                data: img.data.clone(),
+                            },
+                            cache_control: None,
+                        });
+                    }
+                }
                 messages.push(ClaudeMessage {
                     role: "user".to_string(),
                     content,
@@ -720,9 +774,35 @@ pub fn translate_ai_request(
                     .as_ref()
                     .context("Tool message missing tool_call_id")?;
 
+                let tool_content = if msg.images.is_empty() {
+                    ClaudeToolResultContent::Text(
+                        msg.content.clone().unwrap_or_else(|| "{}".to_string()),
+                    )
+                } else {
+                    let mut blocks = Vec::new();
+                    if let Some(text) = &msg.content
+                        && !text.is_empty()
+                    {
+                        blocks.push(ClaudeContent::Text {
+                            text: text.clone(),
+                            cache_control: None,
+                        });
+                    }
+                    for img in &msg.images {
+                        blocks.push(ClaudeContent::Image {
+                            source: ClaudeImageSource {
+                                source_type: "base64".to_string(),
+                                media_type: img.media_type.clone(),
+                                data: img.data.clone(),
+                            },
+                            cache_control: None,
+                        });
+                    }
+                    ClaudeToolResultContent::Blocks(blocks)
+                };
                 let content = vec![ClaudeContent::ToolResult {
                     tool_use_id: tool_call_id.clone(),
-                    content: msg.content.clone().unwrap_or_else(|| "{}".to_string()),
+                    content: tool_content,
                     is_error: None,
                     cache_control: None,
                 }];
@@ -795,7 +875,8 @@ pub fn apply_cache_control(request: &mut ClaudeRequest) {
         && let Some(content) = message.content.last_mut()
         && let ClaudeContent::Text { cache_control, .. }
         | ClaudeContent::Thinking { cache_control, .. }
-        | ClaudeContent::ToolResult { cache_control, .. } = content
+        | ClaudeContent::ToolResult { cache_control, .. }
+        | ClaudeContent::Image { cache_control, .. } = content
     {
         *cache_control = Some(CacheControl {
             cache_type: "ephemeral".to_string(),
@@ -834,8 +915,8 @@ pub fn translate_ai_response(resp: &ClaudeResponse) -> Result<AiResponse> {
                     thought_signature: None,
                 });
             }
-            ClaudeContent::ToolResult { .. } => {
-                // Tool results shouldn't appear in responses, but skip if they do
+            ClaudeContent::ToolResult { .. } | ClaudeContent::Image { .. } => {
+                // Tool results and images shouldn't appear in responses, but skip if they do
             }
         }
     }
@@ -1219,6 +1300,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }]),
             false,
             1024,
@@ -1661,6 +1743,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }]);
         let plain = local_client(&server.url)
             .generate_content(request.clone())
@@ -1854,6 +1937,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }]);
 
         let claude_req = translate_ai_request(&req, false, 4096, None, None).unwrap();
@@ -1902,6 +1986,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }]);
         req.system = Some("You are helpful.".to_string());
 
@@ -1937,6 +2022,7 @@ mod tests {
                 thought_signature: None,
             }]),
             tool_call_id: None,
+            images: Vec::new(),
         }]);
 
         let claude_req = translate_ai_request(&req, false, 4096, None, None)?;
@@ -1973,6 +2059,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             },
             AiMessage {
                 role: AiRole::Assistant,
@@ -1981,6 +2068,7 @@ mod tests {
                 thought_signature: Some("sig_abc".to_string()),
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             },
         ]);
 
@@ -2016,6 +2104,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: Some("call_1".to_string()),
+            images: Vec::new(),
         }]);
 
         let claude_req = translate_ai_request(&req, false, 4096, None, None)?;
@@ -2046,6 +2135,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }]);
         req.tools = Some(vec![AiTool {
             name: "read_file".to_string(),
@@ -2245,6 +2335,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }]);
         req.response_format = Some(crate::ai::AiResponseFormat::Json { schema: None });
 
@@ -2268,6 +2359,7 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }]);
         req.system = Some("System prompt.".to_string());
 
@@ -2284,6 +2376,44 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_translate_user_and_tool_images_for_claude() -> Result<()> {
+        let req = make_request(vec![
+            AiMessage {
+                role: AiRole::User,
+                content: Some("what is this?".to_string()),
+                images: vec![crate::ai::AiImage {
+                    media_type: "image/png".to_string(),
+                    data: "AAAA".to_string(),
+                }],
+                ..Default::default()
+            },
+            AiMessage {
+                role: AiRole::Tool,
+                tool_call_id: Some("call_1".to_string()),
+                content: Some("image loaded".to_string()),
+                images: vec![crate::ai::AiImage {
+                    media_type: "image/webp".to_string(),
+                    data: "BBBB".to_string(),
+                }],
+                ..Default::default()
+            },
+        ]);
+        let claude_req = translate_ai_request(&req, true, 4096, None, None)?;
+        let json = serde_json::to_value(&claude_req)?;
+        assert_eq!(json["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(json["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(json["messages"][0]["content"][1]["source"]["media_type"], "image/png");
+        assert_eq!(json["messages"][0]["content"][1]["source"]["data"], "AAAA");
+        let tr = &json["messages"][1]["content"][0];
+        assert_eq!(tr["type"], "tool_result");
+        assert_eq!(tr["content"][0]["type"], "text");
+        assert_eq!(tr["content"][1]["type"], "image");
+        assert_eq!(tr["content"][1]["source"]["media_type"], "image/webp");
+        assert_eq!(tr["content"][1]["source"]["data"], "BBBB");
         Ok(())
     }
 }

@@ -70,7 +70,7 @@ pub struct VllmRequest {
 pub struct VllmMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<crate::ai::openai::OpenAiContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<VllmToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -329,7 +329,7 @@ fn translate_vllm_request(
     enable_tools: bool,
 ) -> Result<VllmRequest> {
     let mut messages = Vec::new();
-
+    let mut pending_tool_images: Vec<crate::ai::AiImage> = Vec::new();
     let mut system_text = request.system.unwrap_or_default();
 
     // Without guided decoding the JSON requirement has to be enforced through
@@ -349,7 +349,7 @@ fn translate_vllm_request(
     if !system_text.is_empty() {
         messages.push(VllmMessage {
             role: "system".to_string(),
-            content: Some(system_text),
+            content: Some(crate::ai::openai::OpenAiContent::Text(system_text)),
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
@@ -357,12 +357,31 @@ fn translate_vllm_request(
         });
     }
 
+    let flush_vllm_tool_images =
+        |messages: &mut Vec<VllmMessage>, pending: &mut Vec<crate::ai::AiImage>| {
+            if pending.is_empty() {
+                return;
+            }
+            let parts = crate::ai::openai::build_tool_image_parts(std::mem::take(pending));
+            messages.push(VllmMessage {
+                role: "user".to_string(),
+                content: Some(crate::ai::openai::OpenAiContent::Parts(parts)),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                reasoning: None,
+            });
+        };
+
     for msg in request.messages {
+        if !matches!(msg.role, AiRole::Tool) {
+            flush_vllm_tool_images(&mut messages, &mut pending_tool_images);
+        }
         match msg.role {
             AiRole::System => {
                 messages.push(VllmMessage {
                     role: "system".to_string(),
-                    content: msg.content,
+                    content: msg.content.map(crate::ai::openai::OpenAiContent::Text),
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
@@ -372,7 +391,7 @@ fn translate_vllm_request(
             AiRole::User => {
                 messages.push(VllmMessage {
                     role: "user".to_string(),
-                    content: msg.content,
+                    content: crate::ai::openai::build_user_content(msg.content, msg.images),
                     tool_calls: None,
                     tool_call_id: None,
                     reasoning_content: None,
@@ -382,7 +401,7 @@ fn translate_vllm_request(
             AiRole::Assistant => {
                 messages.push(VllmMessage {
                     role: "assistant".to_string(),
-                    content: msg.content,
+                    content: msg.content.map(crate::ai::openai::OpenAiContent::Text),
                     tool_calls: msg.tool_calls.map(|tc| {
                         tc.into_iter()
                             .map(|t| VllmToolCall {
@@ -401,9 +420,10 @@ fn translate_vllm_request(
                 });
             }
             AiRole::Tool => {
+                pending_tool_images.extend(msg.images);
                 messages.push(VllmMessage {
                     role: "tool".to_string(),
-                    content: msg.content,
+                    content: msg.content.map(crate::ai::openai::OpenAiContent::Text),
                     tool_calls: None,
                     tool_call_id: msg.tool_call_id,
                     reasoning_content: None,
@@ -412,7 +432,7 @@ fn translate_vllm_request(
             }
         }
     }
-
+    flush_vllm_tool_images(&mut messages, &mut pending_tool_images);
     let tools = request.tools.filter(|_| enable_tools).and_then(|t| {
         if t.is_empty() {
             None
@@ -474,7 +494,8 @@ fn fit_messages_to_budget(messages: &mut [VllmMessage], input_budget: usize) {
         .iter()
         .map(|m| {
             m.content
-                .as_deref()
+                .as_ref()
+                .and_then(|c| c.as_deref())
                 .map_or(0, TokenBudget::approximate_tokens)
         })
         .collect();
@@ -503,13 +524,13 @@ fn fit_messages_to_budget(messages: &mut [VllmMessage], input_budget: usize) {
         if counts[i] == 0 || allowed[i] >= counts[i] {
             continue;
         }
-        let content = msg.content.as_deref().unwrap_or_default();
+        let content = msg.content.as_ref().and_then(|c| c.as_deref()).unwrap_or_default();
         let keep_bytes = content.len() * allowed[i] / counts[i];
         let kept = crate::utils::utf8_prefix(content, keep_bytes);
-        msg.content = Some(format!(
+        msg.content = Some(crate::ai::openai::OpenAiContent::Text(format!(
             "{}\n[... truncated to fit the model context window ...]",
             kept
-        ));
+        )));
     }
 }
 
@@ -552,10 +573,11 @@ fn translate_vllm_response(resp: VllmResponse) -> Result<AiResponse> {
         .message
         .reasoning_content
         .or(choice.message.reasoning);
+    let raw_content = choice.message.content.and_then(|c| c.into_text());
     let (thought, content) = if reasoning.is_some() {
-        (reasoning, choice.message.content)
+        (reasoning, raw_content)
     } else {
-        split_think_block(choice.message.content)
+        split_think_block(raw_content)
     };
 
     let tool_calls = choice.message.tool_calls.map(|tc| {
@@ -708,6 +730,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -736,7 +759,7 @@ mod tests {
     fn assistant_message(content: Option<&str>) -> VllmMessage {
         VllmMessage {
             role: "assistant".to_string(),
-            content: content.map(|c| c.to_string()),
+            content: content.map(|c| crate::ai::openai::OpenAiContent::Text(c.to_string())),
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
@@ -790,10 +813,10 @@ mod tests {
         assert_eq!(vllm_req.messages[0].role, "system");
         assert_eq!(
             vllm_req.messages[0].content,
-            Some("You are helpful.".to_string())
+            Some(crate::ai::openai::OpenAiContent::Text("You are helpful.".to_string()))
         );
         assert_eq!(vllm_req.messages[1].role, "user");
-        assert_eq!(vllm_req.messages[1].content, Some("Hello!".to_string()));
+        assert_eq!(vllm_req.messages[1].content, Some(crate::ai::openai::OpenAiContent::Text("Hello!".to_string())));
         assert_eq!(vllm_req.temperature, Some(0.7));
         assert_eq!(vllm_req.max_tokens, Some(4096));
         assert!(vllm_req.chat_template_kwargs.is_none());
@@ -836,8 +859,9 @@ mod tests {
         assert!(vllm_req.response_format.is_none());
         assert_eq!(vllm_req.messages[0].role, "system");
         let system = vllm_req.messages[0].content.as_ref().unwrap();
-        assert!(system.starts_with("You are helpful."));
-        assert!(system.contains("valid JSON object"));
+        let system_text = system.as_deref().unwrap();
+        assert!(system_text.starts_with("You are helpful."));
+        assert!(system_text.contains("valid JSON object"));
 
         Ok(())
     }
@@ -856,6 +880,7 @@ mod tests {
                 .content
                 .as_ref()
                 .unwrap()
+                .as_deref().unwrap()
                 .contains("valid JSON object")
         );
 
@@ -877,7 +902,7 @@ mod tests {
         // The prompt is left untouched when guided decoding enforces JSON.
         assert_eq!(
             vllm_req.messages[0].content,
-            Some("You are helpful.".to_string())
+            Some(crate::ai::openai::OpenAiContent::Text("You are helpful.".to_string()))
         );
 
         Ok(())
@@ -899,6 +924,7 @@ mod tests {
                     thought_signature: None,
                 }]),
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: None,
@@ -993,14 +1019,15 @@ mod tests {
         fit_messages_to_budget(&mut messages, 1000);
 
         // The small message must survive untouched; only the large one is cut.
-        assert_eq!(messages[0].content.as_deref(), Some(small));
+        assert_eq!(messages[0].content.as_ref().and_then(|c| c.as_deref()), Some(small));
         let truncated = messages[1].content.as_ref().unwrap();
-        assert!(truncated.len() < large.len());
-        assert!(truncated.ends_with("[... truncated to fit the model context window ...]"));
+        let truncated_text = truncated.as_deref().unwrap();
+        assert!(truncated_text.len() < large.len());
+        assert!(truncated_text.ends_with("[... truncated to fit the model context window ...]"));
 
         let total: usize = messages
             .iter()
-            .map(|m| TokenBudget::approximate_tokens(m.content.as_deref().unwrap()))
+            .map(|m| TokenBudget::approximate_tokens(m.content.as_ref().and_then(|c| c.as_deref()).unwrap()))
             .sum();
         // Allow some slack for the truncation marker.
         assert!(total < 1100, "total {} tokens exceeds budget", total);
@@ -1014,7 +1041,7 @@ mod tests {
         // Must not panic on a UTF-8 boundary.
         fit_messages_to_budget(&mut messages, 100);
 
-        assert!(messages[0].content.as_ref().unwrap().len() < large.len());
+        assert!(messages[0].content.as_ref().and_then(|c| c.as_deref()).unwrap().len() < large.len());
     }
 
     #[test]
@@ -1218,5 +1245,37 @@ mod tests {
 
         let err = VllmError::ApiError(reqwest::StatusCode::BAD_REQUEST, "bad".to_string());
         assert_eq!(err.ai_error_class(), AiErrorClass::Fatal);
+    }
+
+    #[test]
+    fn test_translate_vllm_tool_images_flushed_as_user_message() -> Result<()> {
+        let req = AiRequest {
+            system: None,
+            messages: vec![
+                AiMessage {
+                    role: AiRole::Tool,
+                    tool_call_id: Some("c1".to_string()),
+                    content: Some("ok".to_string()),
+                    images: vec![crate::ai::AiImage {
+                        media_type: "image/png".to_string(),
+                        data: "CCCC".to_string(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            tools: None,
+            temperature: None,
+            response_format: None,
+            context_tag: None,
+            reasoning_effort: None,
+            conversation_id: None,
+        };
+        let vreq = translate_vllm_request(req, None, None, false, true)?;
+        let json = serde_json::to_value(&vreq)?;
+        assert_eq!(json["messages"][0]["role"], "tool");
+        assert_eq!(json["messages"][0]["content"], "ok");
+        assert_eq!(json["messages"][1]["role"], "user");
+        assert_eq!(json["messages"][1]["content"][1]["image_url"]["url"], "data:image/png;base64,CCCC");
+        Ok(())
     }
 }

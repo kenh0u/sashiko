@@ -550,6 +550,7 @@ impl Worker {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+            images: Vec::new(),
             });
         }
 

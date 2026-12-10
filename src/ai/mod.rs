@@ -36,6 +36,15 @@ pub enum AiRole {
     Tool,
 }
 
+/// An inline base64-encoded image attached to a user message or tool result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AiImage {
+    /// MIME media type (e.g. `"image/png"`, `"image/jpeg"`).
+    pub media_type: String,
+    /// Raw base64-encoded image bytes (without a `data:` URL prefix).
+    pub data: String,
+}
+
 /// A single message in an AI conversation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiMessage {
@@ -55,6 +64,23 @@ pub struct AiMessage {
     /// Optional ID matching a tool call (required for Tool role).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Optional inline images (for User or Tool messages).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<AiImage>,
+}
+
+impl Default for AiMessage {
+    fn default() -> Self {
+        Self {
+            role: AiRole::User,
+            content: None,
+            thought: None,
+            thought_signature: None,
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        }
+    }
 }
 
 /// Represents a request from the AI to call a specific tool/function.
@@ -1899,6 +1925,7 @@ mod tests {
                 thought_signature: None,
                 tool_calls: None,
                 tool_call_id: None,
+                images: Vec::new(),
             }],
             tools: None,
             temperature: Some(0.5),
