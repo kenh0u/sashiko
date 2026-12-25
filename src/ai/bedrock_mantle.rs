@@ -761,8 +761,8 @@ mod tests {
             thought_signature: None,
             tool_calls: None,
             tool_call_id: None,
-        },
-        images: Vec::new(),
+            images: Vec::new(),
+        }
     }
 
     fn request(messages: Vec<AiMessage>) -> AiRequest {
