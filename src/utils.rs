@@ -21,15 +21,29 @@ use std::sync::OnceLock;
 /// the installed prompt bundle, and the response cache for a review with no
 /// database beside it.
 pub fn data_home() -> Result<PathBuf> {
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(data_home));
     }
 
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         return Ok(Path::new(&home).join(".local/share"));
     }
 
     Ok(std::env::current_dir()?.join(".local/share"))
+}
+
+/// The XDG state directory (`$XDG_STATE_HOME` or `~/.local/state`), where
+/// mutable runtime credentials such as rotating OAuth token files live.
+pub fn state_home() -> Result<PathBuf> {
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(state_home));
+    }
+
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Ok(Path::new(&home).join(".local/state"));
+    }
+
+    Ok(std::env::current_dir()?.join(".local/state"))
 }
 
 static KEY_REGEX: OnceLock<Regex> = OnceLock::new();
