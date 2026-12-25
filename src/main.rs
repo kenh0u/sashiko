@@ -444,6 +444,57 @@ enum Commands {
         #[command(subcommand)]
         command: BugsMainCommand,
     },
+
+    /// Manage isolated OpenAI subscription (ChatGPT / Codex) OAuth credentials
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AuthCommand {
+    /// Sign in with an OpenAI subscription via device code or browser PKCE
+    Login {
+        /// Use loopback browser PKCE flow (falls back to device code if ports 1455/1457 are busy)
+        #[arg(long, conflicts_with = "device")]
+        browser: bool,
+
+        /// Strictly use headless device-code flow without falling back to browser PKCE
+        #[arg(long)]
+        device: bool,
+
+        /// Print the browser authorization URL without spawning a browser process
+        #[arg(long)]
+        no_open: bool,
+
+        /// Override OAuth credential file path (default: $OPENAI_OAUTH_FILE, then
+        /// [ai.openai_compat] oauth_file, else $XDG_STATE_HOME/sashiko/openai-oauth.json)
+        #[arg(long)]
+        auth_file: Option<PathBuf>,
+
+        /// Override OAuth issuer URL
+        #[arg(long)]
+        issuer: Option<String>,
+    },
+
+    /// Inspect stored OAuth credential path, masked account ID, and expiry (read-only)
+    Status {
+        /// Override OAuth credential file path
+        #[arg(long)]
+        auth_file: Option<PathBuf>,
+
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Delete stored OAuth credentials under the sibling advisory lock
+    Logout {
+        /// Override OAuth credential file path
+        #[arg(long)]
+        auth_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -632,6 +683,8 @@ fn cli_overrides(cli: &Cli) -> Overrides {
         Some(Commands::Notes { .. }) => Overrides::default(),
         // Reads only the repository path, which no flag here shadows.
         Some(Commands::Repo { .. }) => Overrides::default(),
+        // Manages isolated OAuth credentials without overriding review settings.
+        Some(Commands::Auth { .. }) => Overrides::default(),
     }
 }
 
@@ -728,7 +781,8 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             Commands::Review { .. }
             | Commands::Notes { .. }
             | Commands::Scan { .. }
-            | Commands::Bugs { .. },
+            | Commands::Bugs { .. }
+            | Commands::Auth { .. },
         ) => sashiko::logging::LogCommandKind::InteractiveCli,
         Some(Commands::Repo { .. }) => sashiko::logging::LogCommandKind::RepoSync,
         Some(Commands::Worker { .. }) => sashiko::logging::LogCommandKind::Worker,
@@ -764,7 +818,7 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(settings) => {
             if !matches!(
                 cli.command,
-                Some(Commands::Init { .. } | Commands::Worker { .. })
+                Some(Commands::Init { .. } | Commands::Worker { .. } | Commands::Auth { .. })
             ) {
                 for warning in settings.deprecated_setting_warnings() {
                     tracing::warn!("{} (in {})", warning, settings_path.display());
@@ -1077,6 +1131,10 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+            Commands::Auth { command } => {
+                handle_auth_command(command, settings_result.as_ref().ok()).await?;
+                return Ok(());
+            }
         }
     }
 
@@ -1089,6 +1147,104 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = (cli, settings_path, settings_result, overridden, project);
         Err("this build has no daemon; rebuild with --features server".into())
     }
+}
+
+async fn handle_auth_command(
+    command: &AuthCommand,
+    settings: Option<&Settings>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sashiko::ai::openai_oauth::{
+        LoginMethod, inspect_status, login_auto, logout, resolve_oauth_file,
+    };
+
+    let resolve_path = |flag: Option<&Path>| -> anyhow::Result<PathBuf> {
+        let configured = flag.or_else(|| {
+            settings
+                .and_then(|s| s.ai.openai_compat.as_ref())
+                .and_then(|c| c.oauth_file.as_deref())
+        });
+        resolve_oauth_file(configured, "sashiko")
+    };
+
+    match command {
+        AuthCommand::Login {
+            browser,
+            device,
+            no_open,
+            auth_file,
+            issuer,
+        } => {
+            let path = resolve_path(auth_file.as_deref())?;
+            let method = if *browser {
+                LoginMethod::BrowserPkce
+            } else if *device {
+                LoginMethod::DeviceCode
+            } else {
+                LoginMethod::AutoDeviceFirst
+            };
+            let outcome = login_auto(method, path, issuer.clone(), !*no_open, "sashiko").await?;
+            println!(
+                "Saved OpenAI OAuth credentials ({}) to {}",
+                outcome.flow,
+                outcome.auth_file.display()
+            );
+            if let Some(acct) = &outcome.account_id_masked {
+                println!("Account ID: {acct}");
+            }
+            if let Some(exp) = outcome.expires_at {
+                println!("Access token expires at: {exp} (unix)");
+            }
+        }
+        AuthCommand::Status { auth_file, json } => {
+            let path = resolve_path(auth_file.as_deref())?;
+            let report = inspect_status(&path);
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if !report.exists {
+                println!(
+                    "Not signed in (no OpenAI OAuth file at {}). Run 'sashiko auth login'.",
+                    report.auth_file.display()
+                );
+            } else if !report.valid {
+                println!(
+                    "Invalid OpenAI OAuth file at {}: {}",
+                    report.auth_file.display(),
+                    report.error.as_deref().unwrap_or("malformed credentials")
+                );
+            } else {
+                println!("OpenAI OAuth file: {}", report.auth_file.display());
+                println!(
+                    "Access token: {}",
+                    if report.expired {
+                        "expired (will refresh on next request)"
+                    } else {
+                        "active"
+                    }
+                );
+                if let Some(rem) = report.expires_in_secs {
+                    println!("Expires in: {rem}s");
+                }
+                if let Some(acct) = &report.account_id_masked {
+                    println!("Account ID: {acct}");
+                }
+                if let Some(residency) = &report.residency {
+                    println!("Residency: {residency}");
+                }
+                if let Some(last) = &report.last_refresh {
+                    println!("Last refresh: {last}");
+                }
+            }
+        }
+        AuthCommand::Logout { auth_file } => {
+            let path = resolve_path(auth_file.as_deref())?;
+            if logout(&path).await? {
+                println!("Removed OpenAI OAuth credentials at {}", path.display());
+            } else {
+                println!("No OpenAI OAuth credentials found at {}", path.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "server")]
@@ -8013,5 +8169,55 @@ mod tests {
             stored_msg.is_some(),
             "filtered NNTP messages remain stored in messages for thread continuity"
         );
+    }
+
+    #[test]
+    fn test_cli_auth_subcommands() {
+        let login = Cli::parse_from([
+            "sashiko",
+            "auth",
+            "login",
+            "--browser",
+            "--no-open",
+            "--auth-file",
+            "/tmp/oauth.json",
+        ]);
+        match login.command {
+            Some(Commands::Auth {
+                command:
+                    AuthCommand::Login {
+                        browser,
+                        device,
+                        no_open,
+                        auth_file,
+                        ..
+                    },
+            }) => {
+                assert!(browser);
+                assert!(!device);
+                assert!(no_open);
+                assert_eq!(auth_file.as_deref(), Some(Path::new("/tmp/oauth.json")));
+            }
+            _ => panic!("expected auth login command"),
+        }
+
+        let status = Cli::parse_from(["sashiko", "auth", "status", "--json"]);
+        match status.command {
+            Some(Commands::Auth {
+                command: AuthCommand::Status { json, auth_file },
+            }) => {
+                assert!(json);
+                assert!(auth_file.is_none());
+            }
+            _ => panic!("expected auth status command"),
+        }
+
+        let logout = Cli::parse_from(["sashiko", "auth", "logout"]);
+        assert!(matches!(
+            logout.command,
+            Some(Commands::Auth {
+                command: AuthCommand::Logout { .. }
+            })
+        ));
     }
 }

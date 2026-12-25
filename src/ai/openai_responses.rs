@@ -22,22 +22,25 @@
 //!
 //! See designs/DESIGN_OPENAI_RESPONSES_TRANSPORT.md.
 
-use anyhow::Context;
 use crate::ai::openai_common::{
-    NewAssembler, OpenAiCompatError, StreamAssembler, build_http_client_with_key, event_json,
-    lenient_option, normalize_base_url, post_json, stream_protocol_error,
+    NewAssembler, OpenAiCompatError, StreamAssembler, build_bare_http_client,
+    build_http_client_with_key, event_json, is_codex_subscription_url, lenient_option,
+    normalize_base_url, post_json_with_fallbacks, stream_protocol_error,
 };
+use crate::ai::openai_oauth::OpenAiOAuthManager;
 use crate::ai::sse::{Flow, SseEvent};
 use crate::ai::{
-    AiImage, AiMessage, AiProvider, AiRequest, AiResponse, AiResponseFormat, AiRole, AiTool,
-    AiUsage, ProviderCapabilities, ToolCall,
+    AiDelta, AiImage, AiMessage, AiProvider, AiRequest, AiResponse, AiResponseFormat, AiRole,
+    AiTool, AiUsage, Delivery, DeltaSink, ProviderCapabilities, ToolCall, deltas_of,
 };
 use crate::settings::ServiceTier;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reqwest::Client;
+use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -49,6 +52,15 @@ const ENDPOINT_PATH: &str = "/responses";
 /// so this is the only way the next turn can hand the chain back.
 const INCLUDE_ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 
+/// Fallback top-level `instructions` required by the ChatGPT / Codex
+/// subscription backend when a caller supplies no system prompt.
+const DEFAULT_CODEX_INSTRUCTIONS: &str = "You are a helpful assistant.";
+
+/// Default `originator` header identifying Sashiko when speaking to the
+/// ChatGPT / Codex subscription backend (callers such as `chassis` can
+/// override via `extra_headers`).
+const DEFAULT_ORIGINATOR: &str = "sashiko";
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ResponsesRequest {
     pub model: String,
@@ -59,6 +71,10 @@ pub struct ResponsesRequest {
     pub input: Vec<ResponsesItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ResponsesTool>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,6 +97,8 @@ pub struct ResponsesRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponsesReasoningConfig {
     pub effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,7 +173,8 @@ pub struct ResponsesFunctionCallOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponsesReasoning {
-    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Empty unless the request asked for a summary.  Serialized even so:
     /// the endpoint requires the field on an item sent back as input.
     #[serde(default)]
@@ -264,15 +283,18 @@ pub struct OpenAiResponsesClient {
     model: String,
     base_url: String,
     context_window_size: usize,
-    max_tokens: u32,
+    max_tokens: Option<u32>,
     effort: Option<String>,
     service_tier: Option<ServiceTier>,
-    /// Learned by post_json; see there.
+    /// Learned by post_json_with_fallbacks; see there.
     temperature_unsupported: AtomicBool,
+    /// Learned when an endpoint refuses max_output_tokens.
+    max_output_tokens_unsupported: AtomicBool,
     /// Ask for an event stream, which keeps bytes flowing while the model
     /// works; see ResponsesStream.
     stream: bool,
-    extra_headers: reqwest::header::HeaderMap,
+    extra_headers: HeaderMap,
+    oauth: Option<Arc<OpenAiOAuthManager>>,
     client: Client,
 }
 
@@ -317,14 +339,60 @@ impl OpenAiResponsesClient {
             model,
             base_url,
             context_window_size,
-            max_tokens,
+            max_tokens: (max_tokens > 0).then_some(max_tokens),
             effort,
             service_tier,
             temperature_unsupported: AtomicBool::new(false),
+            max_output_tokens_unsupported: AtomicBool::new(false),
             stream: false,
-            extra_headers: reqwest::header::HeaderMap::new(),
+            extra_headers: HeaderMap::new(),
+            oauth: None,
             client,
         })
+    }
+
+    /// Builds a Responses client backed by an OpenAI subscription OAuth grant.
+    ///
+    /// Uses a bare HTTP client so process-wide `OPENAI_API_KEY` environment
+    /// variables never collide with the dynamic OAuth bearer token, enables
+    /// SSE streaming by default (required by `chatgpt.com/backend-api/codex`),
+    /// and omits `max_output_tokens` on ChatGPT / Codex subscription URLs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_oauth(
+        base_url: String,
+        model: String,
+        context_window_size: usize,
+        max_tokens: Option<u32>,
+        api_timeout_secs: u64,
+        effort: Option<String>,
+        service_tier: Option<ServiceTier>,
+        oauth: Arc<OpenAiOAuthManager>,
+    ) -> Result<Self> {
+        let client = build_bare_http_client(api_timeout_secs)?;
+        let base_url = normalize_base_url(&base_url, ENDPOINT_PATH)?;
+
+        Ok(Self {
+            model,
+            base_url,
+            context_window_size,
+            max_tokens: max_tokens.filter(|&n| n > 0),
+            effort,
+            service_tier,
+            temperature_unsupported: AtomicBool::new(false),
+            max_output_tokens_unsupported: AtomicBool::new(false),
+            stream: true,
+            extra_headers: HeaderMap::new(),
+            oauth: Some(oauth),
+            client,
+        })
+    }
+
+    /// Whether requests must follow the stricter ChatGPT / Codex subscription
+    /// Responses dialect (no `max_output_tokens`, typed message content parts,
+    /// required `instructions`, `"developer"` role, and stateless reasoning
+    /// replay).
+    pub fn is_codex_mode(&self) -> bool {
+        self.oauth.is_some() || is_codex_subscription_url(&self.base_url)
     }
 
     /// Asks for each reply as an event stream rather than one document.
@@ -338,7 +406,6 @@ impl OpenAiResponsesClient {
         mut self,
         headers: &std::collections::BTreeMap<String, String>,
     ) -> Result<Self> {
-        use reqwest::header::{HeaderName, HeaderValue};
         for (name, value) in headers {
             let header_name = HeaderName::from_bytes(name.as_bytes())
                 .with_context(|| format!("invalid extra header name {name:?}"))?;
@@ -356,20 +423,57 @@ impl OpenAiResponsesClient {
     }
 
     fn build_request(&self, request: AiRequest) -> Result<ResponsesRequest> {
-        let mut responses_req = translate_ai_request(request, self.max_tokens)?;
+        let codex_mode = self.is_codex_mode();
+        let max_tokens = if codex_mode { None } else { self.max_tokens };
+        let mut responses_req = translate_ai_request_with_mode(request, max_tokens, codex_mode)?;
         responses_req.model = self.model.clone();
         // Omitted unless configured, which leaves the model at whatever
         // effort it defaults to.
-        responses_req.reasoning = self
-            .effort
-            .clone()
-            .map(|effort| ResponsesReasoningConfig { effort });
+        responses_req.reasoning = self.effort.clone().map(|effort| {
+            let summary =
+                (codex_mode && !effort.eq_ignore_ascii_case("none")).then(|| "auto".to_string());
+            ResponsesReasoningConfig { effort, summary }
+        });
         responses_req.service_tier = self.service_tier;
         Ok(responses_req)
     }
 
+    fn build_oauth_headers(&self, oauth_headers: &HeaderMap, streaming: bool) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static(concat!("sashiko/", env!("CARGO_PKG_VERSION"))),
+        );
+        headers.insert(
+            HeaderName::from_static("originator"),
+            HeaderValue::from_static(DEFAULT_ORIGINATOR),
+        );
+        if streaming {
+            headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        }
+        for (name, value) in oauth_headers {
+            headers.insert(name.clone(), value.clone());
+        }
+        for (name, value) in &self.extra_headers {
+            headers.insert(name.clone(), value.clone());
+        }
+        headers
+    }
+
     async fn post_request(&self, body: &mut Value) -> Result<ResponsesResponse, OpenAiCompatError> {
-        let stream = if self.stream {
+        self.post_request_with(body, false, None)
+            .await
+            .map(|(resp, _)| resp)
+    }
+
+    async fn post_request_with(
+        &self,
+        body: &mut Value,
+        force_stream: bool,
+        on_delta: Option<DeltaSink<'_>>,
+    ) -> Result<(ResponsesResponse, bool), OpenAiCompatError> {
+        let streaming = self.stream || force_stream || self.is_codex_mode();
+        let stream = if streaming {
             if let Some(fields) = body.as_object_mut() {
                 fields.insert("stream".to_string(), Value::Bool(true));
             }
@@ -377,17 +481,58 @@ impl OpenAiResponsesClient {
         } else {
             None
         };
-        let response: ResponsesResponse = post_json(
-            &self.client,
-            &self.base_url,
-            &self.extra_headers,
-            body,
-            &self.temperature_unsupported,
-            stream,
-            None,
-        )
-        .await?
-        .0;
+
+        let (response, streamed): (ResponsesResponse, bool) = if let Some(oauth) = &self.oauth {
+            let auth = oauth.resolve_auth().await?;
+            let headers = self.build_oauth_headers(&auth.headers, streaming);
+            match post_json_with_fallbacks(
+                &self.client,
+                &self.base_url,
+                &headers,
+                body,
+                &self.temperature_unsupported,
+                Some(&self.max_output_tokens_unsupported),
+                stream,
+                on_delta,
+            )
+            .await
+            {
+                Err(OpenAiCompatError::AuthenticationError(_)) => {
+                    tracing::debug!(
+                        "OpenAI OAuth request returned 401/403; refreshing token and retrying once"
+                    );
+                    let refreshed = oauth
+                        .refresh_after_unauthorized(auth.access_token())
+                        .await?;
+                    let retry_headers = self.build_oauth_headers(&refreshed.headers, streaming);
+                    post_json_with_fallbacks(
+                        &self.client,
+                        &self.base_url,
+                        &retry_headers,
+                        body,
+                        &self.temperature_unsupported,
+                        Some(&self.max_output_tokens_unsupported),
+                        stream,
+                        on_delta,
+                    )
+                    .await?
+                }
+                other => other?,
+            }
+        } else {
+            post_json_with_fallbacks(
+                &self.client,
+                &self.base_url,
+                &self.extra_headers,
+                body,
+                &self.temperature_unsupported,
+                Some(&self.max_output_tokens_unsupported),
+                stream,
+                on_delta,
+            )
+            .await?
+        };
+
         let details = response.usage.output_tokens_details.as_ref();
         tracing::debug!(
             "OpenAI response received. Tokens: in={}, out={}, reasoning={}, cache_write={}, tier={}",
@@ -406,19 +551,38 @@ impl OpenAiResponsesClient {
             self.service_tier,
             response.service_tier.as_deref(),
         );
-        Ok(response)
+        Ok((response, streamed))
     }
 }
 
-/// Rebuilds a streamed reply.  Each terminal event carries the whole
-/// response object, which is the document a non-streamed request returns,
-/// so every other event is skipped and nothing is pieced together from
-/// deltas.  An `error` event becomes a failed response carrying its code
-/// and message, which response_failure then classifies exactly as it
-/// classifies a failed reply that was not streamed.
+/// Tracks one streamed function call so `AiDelta::ToolCallStart`,
+/// `ToolCallDelta`, and `ToolCallStop` use dense zero-based tool positions
+/// regardless of reasoning/message items occupying earlier `output_index`
+/// positions in the Responses array.
+#[derive(Debug, Default)]
+struct StreamToolSlot {
+    output_index: Option<u64>,
+    item_id: Option<String>,
+    call_id: Option<String>,
+    name: Option<String>,
+    started: bool,
+    has_args: bool,
+    stopped: bool,
+}
+
+/// Rebuilds a streamed reply and emits incremental [`AiDelta`] fragments as
+/// SSE events arrive, reconciling any unstreamed content, tool calls, or
+/// thought signatures when the terminal `response.completed` /
+/// `response.incomplete` event delivers the authoritative response object.
 #[derive(Debug, Default)]
 struct ResponsesStream {
     document: Option<Value>,
+    pending_deltas: Vec<AiDelta>,
+    emitted_thought: String,
+    emitted_any_thought: bool,
+    emitted_text: String,
+    emitted_any_text: bool,
+    tool_slots: Vec<StreamToolSlot>,
 }
 
 /// Events whose `response` field is the finished response.
@@ -431,6 +595,197 @@ const TERMINAL_EVENTS: [&str; 3] = [
 impl ResponsesStream {
     fn boxed() -> Box<dyn StreamAssembler> {
         Box::new(Self::default())
+    }
+
+    fn ensure_tool_slot(&mut self, output_index: Option<u64>, item_id: Option<&str>) -> usize {
+        if let Some(item_id) = item_id.filter(|s| !s.is_empty())
+            && let Some(pos) = self
+                .tool_slots
+                .iter()
+                .position(|s| s.item_id.as_deref() == Some(item_id))
+        {
+            if self.tool_slots[pos].output_index.is_none() {
+                self.tool_slots[pos].output_index = output_index;
+            }
+            return pos;
+        }
+        if let Some(idx) = output_index
+            && let Some(pos) = self
+                .tool_slots
+                .iter()
+                .position(|s| s.output_index == Some(idx))
+        {
+            if self.tool_slots[pos].item_id.is_none() {
+                self.tool_slots[pos].item_id = item_id.filter(|s| !s.is_empty()).map(str::to_owned);
+            }
+            return pos;
+        }
+        self.tool_slots.push(StreamToolSlot {
+            output_index,
+            item_id: item_id.filter(|s| !s.is_empty()).map(str::to_owned),
+            ..Default::default()
+        });
+        self.tool_slots.len() - 1
+    }
+
+    fn maybe_start_tool_slot(&mut self, pos: usize) {
+        let slot = &mut self.tool_slots[pos];
+        if !slot.started
+            && let (Some(id), Some(name)) = (slot.call_id.clone(), slot.name.clone())
+            && !id.is_empty()
+            && !name.is_empty()
+        {
+            slot.started = true;
+            self.pending_deltas.push(AiDelta::ToolCallStart {
+                index: pos,
+                id,
+                name,
+            });
+        }
+    }
+
+    fn on_function_call_item(&mut self, output_index: Option<u64>, item: &Value, done: bool) {
+        let item_id = item.get("id").and_then(Value::as_str);
+        let pos = self.ensure_tool_slot(output_index, item_id);
+        if let Some(call_id) = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.tool_slots[pos].call_id = Some(call_id.to_owned());
+        }
+        if let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.tool_slots[pos].name = Some(name.to_owned());
+        }
+        self.maybe_start_tool_slot(pos);
+
+        if let Some(args) = item
+            .get("arguments")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            && !self.tool_slots[pos].has_args
+            && self.tool_slots[pos].started
+        {
+            self.tool_slots[pos].has_args = true;
+            self.pending_deltas.push(AiDelta::ToolCallDelta {
+                index: pos,
+                arguments: args.to_owned(),
+            });
+        }
+        if done && self.tool_slots[pos].started && !self.tool_slots[pos].stopped {
+            self.tool_slots[pos].stopped = true;
+            self.pending_deltas
+                .push(AiDelta::ToolCallStop { index: pos });
+        }
+    }
+
+    fn reconcile_terminal_deltas(&mut self, response: &Value) {
+        let Ok(parsed) = serde_json::from_value::<ResponsesResponse>(response.clone()) else {
+            return;
+        };
+        if parsed.status.as_deref() == Some("failed") || parsed.error.is_some() {
+            return;
+        }
+        let Ok(mut walk) = walk_output(parsed.output) else {
+            return;
+        };
+
+        if !walk.summaries.is_empty() {
+            let full_thought = walk.summaries.join("\n");
+            if !self.emitted_any_thought && !full_thought.is_empty() {
+                self.emitted_any_thought = true;
+                self.emitted_thought = full_thought.clone();
+                self.pending_deltas
+                    .push(AiDelta::Thought { text: full_thought });
+            } else if full_thought.len() > self.emitted_thought.len()
+                && full_thought.starts_with(&self.emitted_thought)
+            {
+                let suffix = full_thought[self.emitted_thought.len()..].to_owned();
+                self.emitted_thought = full_thought;
+                self.pending_deltas.push(AiDelta::Thought { text: suffix });
+            }
+        }
+
+        if let Ok(Some(signature)) = take_signature(&mut walk.turn_reasoning)
+            && !signature.is_empty()
+        {
+            self.pending_deltas
+                .push(AiDelta::ThoughtSignature { signature });
+        }
+
+        if !walk.texts.is_empty() {
+            let full_text = walk.texts.concat();
+            if !self.emitted_any_text && !full_text.is_empty() {
+                self.emitted_any_text = true;
+                self.emitted_text = full_text.clone();
+                self.pending_deltas.push(AiDelta::Text { text: full_text });
+            } else if full_text.len() > self.emitted_text.len()
+                && full_text.starts_with(&self.emitted_text)
+            {
+                let suffix = full_text[self.emitted_text.len()..].to_owned();
+                self.emitted_text = full_text;
+                self.pending_deltas.push(AiDelta::Text { text: suffix });
+            }
+        }
+
+        for call in walk.tool_calls {
+            if let Some(pos) = self
+                .tool_slots
+                .iter()
+                .position(|s| s.call_id.as_deref() == Some(call.id.as_str()))
+            {
+                if self.tool_slots[pos].name.is_none() {
+                    self.tool_slots[pos].name = Some(call.function_name);
+                }
+                self.maybe_start_tool_slot(pos);
+                if !self.tool_slots[pos].has_args {
+                    self.tool_slots[pos].has_args = true;
+                    self.pending_deltas.push(AiDelta::ToolCallDelta {
+                        index: pos,
+                        arguments: call.arguments.to_string(),
+                    });
+                }
+                if !self.tool_slots[pos].stopped {
+                    self.tool_slots[pos].stopped = true;
+                    self.pending_deltas
+                        .push(AiDelta::ToolCallStop { index: pos });
+                }
+            } else {
+                let pos = self.tool_slots.len();
+                self.tool_slots.push(StreamToolSlot {
+                    output_index: None,
+                    item_id: None,
+                    call_id: Some(call.id.clone()),
+                    name: Some(call.function_name.clone()),
+                    started: true,
+                    has_args: true,
+                    stopped: true,
+                });
+                self.pending_deltas.push(AiDelta::ToolCallStart {
+                    index: pos,
+                    id: call.id,
+                    name: call.function_name,
+                });
+                self.pending_deltas.push(AiDelta::ToolCallDelta {
+                    index: pos,
+                    arguments: call.arguments.to_string(),
+                });
+                self.pending_deltas
+                    .push(AiDelta::ToolCallStop { index: pos });
+            }
+        }
+
+        for pos in 0..self.tool_slots.len() {
+            if self.tool_slots[pos].started && !self.tool_slots[pos].stopped {
+                self.tool_slots[pos].stopped = true;
+                self.pending_deltas
+                    .push(AiDelta::ToolCallStop { index: pos });
+            }
+        }
     }
 }
 
@@ -460,6 +815,7 @@ impl StreamAssembler for ResponsesStream {
                 .ok_or_else(|| {
                     stream_protocol_error(format_args!("{kind} event carries no response object"))
                 })?;
+            self.reconcile_terminal_deltas(&response);
             self.document = Some(response);
             return Ok(Flow::Done);
         }
@@ -488,11 +844,107 @@ impl StreamAssembler for ResponsesStream {
             }));
             return Ok(Flow::Done);
         }
+
+        match kind {
+            "response.reasoning_summary_part.added" => {
+                if self.emitted_any_thought && !self.emitted_thought.ends_with('\n') {
+                    self.emitted_thought.push('\n');
+                    self.pending_deltas.push(AiDelta::Thought {
+                        text: "\n".to_string(),
+                    });
+                }
+            }
+            "response.reasoning_summary_text.delta" => {
+                if let Some(delta) = data
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.emitted_any_thought = true;
+                    self.emitted_thought.push_str(delta);
+                    self.pending_deltas.push(AiDelta::Thought {
+                        text: delta.to_owned(),
+                    });
+                }
+            }
+            "response.output_text.delta" => {
+                if let Some(delta) = data
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.emitted_any_text = true;
+                    self.emitted_text.push_str(delta);
+                    self.pending_deltas.push(AiDelta::Text {
+                        text: delta.to_owned(),
+                    });
+                }
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let output_index = data.get("output_index").and_then(Value::as_u64);
+                if let Some(item) = data.get("item")
+                    && item.get("type").and_then(Value::as_str) == Some("function_call")
+                {
+                    self.on_function_call_item(
+                        output_index,
+                        item,
+                        kind == "response.output_item.done",
+                    );
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let output_index = data.get("output_index").and_then(Value::as_u64);
+                let item_id = data.get("item_id").and_then(Value::as_str);
+                if let Some(delta) = data
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let pos = self.ensure_tool_slot(output_index, item_id);
+                    if self.tool_slots[pos].started {
+                        self.tool_slots[pos].has_args = true;
+                        self.pending_deltas.push(AiDelta::ToolCallDelta {
+                            index: pos,
+                            arguments: delta.to_owned(),
+                        });
+                    }
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let output_index = data.get("output_index").and_then(Value::as_u64);
+                let item_id = data.get("item_id").and_then(Value::as_str);
+                let pos = self.ensure_tool_slot(output_index, item_id);
+                if let Some(args) = data
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    && !self.tool_slots[pos].has_args
+                    && self.tool_slots[pos].started
+                {
+                    self.tool_slots[pos].has_args = true;
+                    self.pending_deltas.push(AiDelta::ToolCallDelta {
+                        index: pos,
+                        arguments: args.to_owned(),
+                    });
+                }
+                if self.tool_slots[pos].started && !self.tool_slots[pos].stopped {
+                    self.tool_slots[pos].stopped = true;
+                    self.pending_deltas
+                        .push(AiDelta::ToolCallStop { index: pos });
+                }
+            }
+            _ => {}
+        }
+
         Ok(Flow::Continue)
     }
 
     fn into_document(self: Box<Self>) -> Value {
         self.document.unwrap_or(Value::Null)
+    }
+
+    fn take_deltas(&mut self) -> Vec<AiDelta> {
+        std::mem::take(&mut self.pending_deltas)
     }
 }
 
@@ -502,7 +954,7 @@ impl StreamAssembler for ResponsesStream {
 /// item that lost its blob cannot be replayed once the turn it belongs to
 /// is gone from the endpoint.  Both drop out here: sending them earns a
 /// 400, while sending none costs the model its chain and nothing else.
-fn replayed_reasoning(signature: &str) -> Vec<ResponsesItem> {
+fn replayed_reasoning(signature: &str, codex_mode: bool) -> Vec<ResponsesItem> {
     let items: Vec<ResponsesItem> = match serde_json::from_str(signature) {
         Ok(items) => items,
         Err(e) => {
@@ -513,9 +965,14 @@ fn replayed_reasoning(signature: &str) -> Vec<ResponsesItem> {
 
     items
         .into_iter()
-        .filter(|item| {
-            matches!(item, ResponsesItem::Reasoning(reasoning)
-                if reasoning.encrypted_content.is_some())
+        .filter_map(|item| match item {
+            ResponsesItem::Reasoning(mut reasoning) if reasoning.encrypted_content.is_some() => {
+                if codex_mode {
+                    reasoning.id = None;
+                }
+                Some(ResponsesItem::Reasoning(reasoning))
+            }
+            _ => None,
         })
         .collect()
 }
@@ -530,24 +987,51 @@ fn take_signature(reasoning: &mut Vec<ResponsesItem>) -> Result<Option<String>> 
     Ok(Some(serde_json::to_string(&std::mem::take(reasoning))?))
 }
 
-fn input_message(role: &str, content: Option<String>) -> ResponsesItem {
+fn input_message(role: &str, content: Option<String>, codex_mode: bool) -> ResponsesItem {
+    let text = content.unwrap_or_default();
+    let content = if codex_mode {
+        let part_type = if role == "assistant" {
+            "output_text"
+        } else {
+            "input_text"
+        };
+        ResponsesContent::Parts(vec![ResponsesContentPart {
+            part_type: part_type.to_string(),
+            text,
+            refusal: None,
+            image_url: None,
+        }])
+    } else {
+        ResponsesContent::Text(text)
+    };
     ResponsesItem::Message(ResponsesMessage {
         role: role.to_string(),
-        content: ResponsesContent::Text(content.unwrap_or_default()),
+        content,
     })
 }
 
-fn build_user_content(content: Option<String>, images: Vec<AiImage>) -> ResponsesContent {
-    if images.is_empty() {
+fn build_user_content(
+    content: Option<String>,
+    images: Vec<AiImage>,
+    codex_mode: bool,
+) -> ResponsesContent {
+    if images.is_empty() && !codex_mode {
         return ResponsesContent::Text(content.unwrap_or_default());
     }
     let mut parts = Vec::new();
-    if let Some(text) = content
-        && !text.is_empty()
-    {
+    if let Some(text) = content {
+        if !text.is_empty() || images.is_empty() {
+            parts.push(ResponsesContentPart {
+                part_type: "input_text".to_string(),
+                text,
+                refusal: None,
+                image_url: None,
+            });
+        }
+    } else if images.is_empty() {
         parts.push(ResponsesContentPart {
             part_type: "input_text".to_string(),
-            text,
+            text: String::new(),
             refusal: None,
             image_url: None,
         });
@@ -579,6 +1063,7 @@ fn push_assistant_turn(
     content: Option<String>,
     thought_signature: Option<String>,
     tool_calls: Option<Vec<ToolCall>>,
+    codex_mode: bool,
 ) {
     let content = content.filter(|text| !text.is_empty());
     let tool_calls = tool_calls.unwrap_or_default();
@@ -588,13 +1073,13 @@ fn push_assistant_turn(
 
     if content.is_some() {
         if let Some(signature) = thought_signature {
-            input.extend(replayed_reasoning(&signature));
+            input.extend(replayed_reasoning(&signature, codex_mode));
         }
-        input.push(input_message("assistant", content));
+        input.push(input_message("assistant", content, codex_mode));
     }
     for call in tool_calls {
         if let Some(signature) = call.thought_signature {
-            input.extend(replayed_reasoning(&signature));
+            input.extend(replayed_reasoning(&signature, codex_mode));
         }
         input.push(ResponsesItem::FunctionCall(ResponsesFunctionCall {
             call_id: call.id,
@@ -605,21 +1090,23 @@ fn push_assistant_turn(
 }
 
 /// The input items a conversation becomes, in order.
-fn translate_input(messages: Vec<AiMessage>) -> Vec<ResponsesItem> {
+fn translate_input(messages: Vec<AiMessage>, codex_mode: bool) -> Vec<ResponsesItem> {
     let mut input = Vec::new();
+    let system_role = if codex_mode { "developer" } else { "system" };
 
     for msg in messages {
         match msg.role {
-            AiRole::System => input.push(input_message("system", msg.content)),
+            AiRole::System => input.push(input_message(system_role, msg.content, codex_mode)),
             AiRole::User => input.push(ResponsesItem::Message(ResponsesMessage {
                 role: "user".to_string(),
-                content: build_user_content(msg.content, msg.images),
+                content: build_user_content(msg.content, msg.images, codex_mode),
             })),
             AiRole::Assistant => push_assistant_turn(
                 &mut input,
                 msg.content,
                 msg.thought_signature,
                 msg.tool_calls,
+                codex_mode,
             ),
             AiRole::Tool => {
                 let output = if msg.images.is_empty() {
@@ -669,10 +1156,33 @@ fn translate_tools(tools: Option<Vec<AiTool>>) -> Option<Vec<ResponsesTool>> {
     })
 }
 
+#[cfg(test)]
 fn translate_ai_request(request: AiRequest, max_tokens: u32) -> Result<ResponsesRequest> {
-    let instructions = request.system;
-    let mut input = translate_input(request.messages);
+    translate_ai_request_with_mode(request, (max_tokens > 0).then_some(max_tokens), false)
+}
+
+fn translate_ai_request_with_mode(
+    request: AiRequest,
+    max_tokens: Option<u32>,
+    codex_mode: bool,
+) -> Result<ResponsesRequest> {
+    let instructions = if codex_mode {
+        Some(
+            request
+                .system
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_CODEX_INSTRUCTIONS.to_string()),
+        )
+    } else {
+        request.system
+    };
+    let mut input = translate_input(request.messages, codex_mode);
     let tools = translate_tools(request.tools);
+    let (tool_choice, parallel_tool_calls) = if codex_mode && tools.is_some() {
+        (Some("auto".to_string()), Some(true))
+    } else {
+        (None, None)
+    };
 
     let text = request.response_format.map(|rf| match rf {
         AiResponseFormat::Json { .. } => serde_json::json!({"format": {"type": "json_object"}}),
@@ -689,9 +1199,11 @@ fn translate_ai_request(request: AiRequest, max_tokens: u32) -> Result<Responses
         .is_some_and(|t| t["format"]["type"] == "json_object")
         && !mentions_json(&input)
     {
+        let marker_role = if codex_mode { "developer" } else { "system" };
         input.push(input_message(
-            "system",
+            marker_role,
             Some("Respond in JSON format.".to_string()),
+            codex_mode,
         ));
     }
 
@@ -701,10 +1213,16 @@ fn translate_ai_request(request: AiRequest, max_tokens: u32) -> Result<Responses
         instructions,
         input,
         tools,
-        temperature: request.temperature,
+        tool_choice,
+        parallel_tool_calls,
+        temperature: if codex_mode {
+            None
+        } else {
+            request.temperature
+        },
         // Set by the caller, which holds the configured level.
         reasoning: None,
-        max_output_tokens: Some(max_tokens),
+        max_output_tokens: if codex_mode { None } else { max_tokens },
         text,
         store: false,
         include: vec![INCLUDE_ENCRYPTED_REASONING.to_string()],
@@ -925,6 +1443,30 @@ impl AiProvider for OpenAiResponsesClient {
         translate_ai_response(resp)
     }
 
+    async fn generate_content_stream(
+        &self,
+        request: AiRequest,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<(AiResponse, Delivery)> {
+        tracing::debug!("Sending streamed OpenAI responses request...");
+
+        let responses_req = self.build_request(request)?;
+        let mut body = serde_json::to_value(&responses_req)?;
+        let (resp, streamed) = self
+            .post_request_with(&mut body, true, Some(on_delta))
+            .await?;
+        let response = translate_ai_response(resp)?;
+        let delivery = if streamed {
+            Delivery::Streamed
+        } else {
+            for delta in deltas_of(&response) {
+                on_delta(delta);
+            }
+            Delivery::Whole
+        };
+        Ok((response, delivery))
+    }
+
     fn get_capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             model_name: self.model.clone(),
@@ -936,14 +1478,18 @@ impl AiProvider for OpenAiResponsesClient {
         // Same knobs as the chat transport, plus the endpoint itself.  One
         // model answers differently over the two, and reaches gpt-5.4 over
         // only one of them, so their entries must not collide.
-        let max_tokens = self.max_tokens.to_string();
+        let max_tokens = (!self.is_codex_mode())
+            .then_some(self.max_tokens)
+            .flatten()
+            .map(|n| n.to_string());
         crate::ai::cache_identity_with(
             &self.model,
             &[
-                ("max_tokens", Some(max_tokens.as_str())),
+                ("max_tokens", max_tokens.as_deref()),
                 ("base_url", Some(self.base_url.as_str())),
                 ("api", Some("responses")),
                 ("effort", self.effort.as_deref()),
+                ("auth", self.oauth.as_ref().map(|_| "oauth")),
             ],
         )
     }
@@ -1866,11 +2412,443 @@ mod tests {
         assert_eq!(input[0]["type"], "message");
         assert_eq!(input[0]["content"][0]["type"], "input_text");
         assert_eq!(input[0]["content"][1]["type"], "input_image");
-        assert_eq!(input[0]["content"][1]["image_url"], "data:image/png;base64,AAAA");
+        assert_eq!(
+            input[0]["content"][1]["image_url"],
+            "data:image/png;base64,AAAA"
+        );
         assert_eq!(input[1]["type"], "function_call_output");
         assert_eq!(input[1]["output"][0]["type"], "input_text");
         assert_eq!(input[1]["output"][1]["type"], "input_image");
-        assert_eq!(input[1]["output"][1]["image_url"], "data:image/jpeg;base64,BBBB");
+        assert_eq!(
+            input[1]["output"][1]["image_url"],
+            "data:image/jpeg;base64,BBBB"
+        );
         Ok(())
+    }
+
+    #[test]
+    fn codex_mode_omits_max_output_tokens_and_uses_typed_parts_and_stateless_reasoning()
+    -> Result<()> {
+        let prior = translate_ai_response(parse(REASONING_FUNCTION_CALL))?;
+        let mut req = sample_request();
+        req.temperature = Some(0.0);
+        req.response_format = Some(AiResponseFormat::Json { schema: None });
+        req.tools = Some(vec![AiTool {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            parameters: json!({"type": "object"}),
+        }]);
+        req.messages = vec![
+            AiMessage {
+                role: AiRole::System,
+                content: Some("Follow workspace rules.".to_string()),
+                ..Default::default()
+            },
+            user_message("inspect it"),
+            AiMessage {
+                role: AiRole::Assistant,
+                content: Some("Checking now.".to_string()),
+                thought_signature: prior.tool_calls.as_ref().unwrap()[0]
+                    .thought_signature
+                    .clone(),
+                tool_calls: prior.tool_calls,
+                ..Default::default()
+            },
+        ];
+
+        let client = OpenAiResponsesClient::new(
+            "https://chatgpt.com/backend-api/codex".to_string(),
+            "gpt-5.4".to_string(),
+            400_000,
+            65536,
+            60,
+            Some("high".to_string()),
+            None,
+        )?;
+        assert!(client.is_codex_mode());
+
+        let built = client.build_request(req)?;
+        let json = serde_json::to_value(&built)?;
+
+        assert!(json.get("max_output_tokens").is_none());
+        assert!(json.get("temperature").is_none());
+        assert_eq!(json["instructions"], DEFAULT_CODEX_INSTRUCTIONS);
+        assert_eq!(json["tool_choice"], "auto");
+        assert_eq!(json["parallel_tool_calls"], true);
+        assert_eq!(json["reasoning"]["effort"], "high");
+        assert_eq!(json["reasoning"]["summary"], "auto");
+
+        let input = json["input"].as_array().unwrap();
+        // System role becomes developer with typed input_text parts.
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["type"], "input_text");
+        assert_eq!(input[0]["content"][0]["text"], "Follow workspace rules.");
+        // User plain text becomes typed input_text parts (never bare string).
+        assert_eq!(input[1]["role"], "user");
+        assert_eq!(input[1]["content"][0]["type"], "input_text");
+        assert_eq!(input[1]["content"][0]["text"], "inspect it");
+        // Replayed reasoning item keeps encrypted_content and summary, omits id.
+        assert_eq!(input[2]["type"], "reasoning");
+        assert!(input[2].get("id").is_none());
+        assert!(input[2]["encrypted_content"].is_string());
+        assert!(input[2]["summary"].is_array());
+        // Assistant text becomes output_text part.
+        assert_eq!(input[3]["role"], "assistant");
+        assert_eq!(input[3]["content"][0]["type"], "output_text");
+        assert_eq!(input[3]["content"][0]["text"], "Checking now.");
+        // Replayed reasoning before function_call also omits id.
+        assert_eq!(input[4]["type"], "reasoning");
+        assert!(input[4].get("id").is_none());
+        assert_eq!(input[5]["type"], "function_call");
+        // Appended JSON marker uses developer role + typed input_text part.
+        assert_eq!(input[6]["role"], "developer");
+        assert_eq!(input[6]["content"][0]["type"], "input_text");
+        assert_eq!(input[6]["content"][0]["text"], "Respond in JSON format.");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_output_tokens_refusal_resends_without_the_field_and_memoizes() {
+        use crate::ai::openai_common::tests::serve_replies;
+
+        let refusal = json!({
+            "error": {
+                "message": "Unsupported parameter: 'max_output_tokens' is not supported with this model.",
+                "type": "invalid_request_error",
+                "param": "max_output_tokens",
+                "code": "unsupported_parameter"
+            }
+        })
+        .to_string();
+        let (base_url, seen) = serve_replies(vec![
+            (400, refusal),
+            (200, MESSAGE.to_string()),
+            (200, MESSAGE.to_string()),
+        ])
+        .await;
+        let client = test_client(&base_url, "gpt-5.4", None);
+
+        let first = client.generate_content(sample_request()).await.unwrap();
+        assert!(first.content.is_some());
+        let second = client.generate_content(sample_request()).await.unwrap();
+        assert!(second.content.is_some());
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0]["max_output_tokens"], 65536);
+        assert!(seen[1].get("max_output_tokens").is_none());
+        assert!(seen[2].get("max_output_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn generate_content_stream_emits_live_sse_deltas_without_duplicating_on_completed() {
+        use crate::ai::openai_common::tests::serve_typed_replies;
+
+        let terminal_resp = json!({
+            "status": "completed",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_live",
+                    "summary": [{"type": "summary_text", "text": "Think step"}],
+                    "encrypted_content": "enc_live_blob"
+                },
+                {
+                    "type": "message",
+                    "id": "msg_live",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Hello world"}]
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_live",
+                    "call_id": "call_live_1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"/tmp/a\"}"
+                }
+            ],
+            "usage": {"input_tokens": 12, "output_tokens": 9, "total_tokens": 21}
+        });
+        let sse_body = event_stream(&[
+            json!({"type": "response.created", "response": {"status": "in_progress", "output": []}}),
+            json!({"type": "response.reasoning_summary_text.delta", "delta": "Think "}),
+            json!({"type": "response.reasoning_summary_text.delta", "delta": "step"}),
+            json!({"type": "response.output_text.delta", "delta": "Hello "}),
+            json!({"type": "response.output_text.delta", "delta": "world"}),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 2,
+                "item": {"type": "function_call", "id": "fc_live", "call_id": "call_live_1", "name": "read_file", "arguments": ""}
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 2,
+                "item_id": "fc_live",
+                "delta": "{\"path\":"
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 2,
+                "item_id": "fc_live",
+                "delta": "\"/tmp/a\"}"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 2,
+                "item": {"type": "function_call", "id": "fc_live", "call_id": "call_live_1", "name": "read_file", "arguments": "{\"path\":\"/tmp/a\"}"}
+            }),
+            json!({"type": "response.completed", "response": terminal_resp}),
+        ]);
+
+        let (base_url, _seen) =
+            serve_typed_replies(vec![(200, "text/event-stream", sse_body)]).await;
+        let client = test_client(&base_url, "gpt-5.4", None);
+        let deltas = std::sync::Mutex::new(Vec::new());
+        let (resp, delivery) = client
+            .generate_content_stream(sample_request(), &|d| {
+                deltas.lock().unwrap().push(d);
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(delivery, Delivery::Streamed);
+        assert_eq!(resp.content.as_deref(), Some("Hello world"));
+        assert_eq!(resp.thought.as_deref(), Some("Think step"));
+        assert_eq!(resp.tool_calls.as_ref().map(Vec::len), Some(1));
+
+        let deltas = deltas.into_inner().unwrap();
+        let text_joined: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                AiDelta::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let thought_joined: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                AiDelta::Thought { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_joined, "Hello world");
+        assert_eq!(thought_joined, "Think step");
+        assert!(
+            deltas
+                .iter()
+                .any(|d| matches!(d, AiDelta::ThoughtSignature { signature } if signature.contains("enc_live_blob")))
+        );
+        assert!(deltas.contains(&AiDelta::ToolCallStart {
+            index: 0,
+            id: "call_live_1".to_string(),
+            name: "read_file".to_string(),
+        }));
+        assert_eq!(
+            deltas
+                .iter()
+                .filter(|d| matches!(d, AiDelta::ToolCallStop { index: 0 }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_client_sends_jwt_headers_omits_max_tokens_and_refreshes_once_on_401() {
+        use crate::ai::openai_oauth::{StoredOAuthCredentials, save_credentials_atomic};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn fake_jwt(account_id: &str, residency: &str, exp: i64) -> String {
+            use sha2::Digest;
+            let b64 = |raw: &[u8]| -> String {
+                const T: &[u8; 64] =
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+                let mut out = String::new();
+                let mut i = 0;
+                while i + 3 <= raw.len() {
+                    let n =
+                        ((raw[i] as u32) << 16) | ((raw[i + 1] as u32) << 8) | (raw[i + 2] as u32);
+                    out.push(T[((n >> 18) & 63) as usize] as char);
+                    out.push(T[((n >> 12) & 63) as usize] as char);
+                    out.push(T[((n >> 6) & 63) as usize] as char);
+                    out.push(T[(n & 63) as usize] as char);
+                    i += 3;
+                }
+                let rem = raw.len() - i;
+                if rem == 1 {
+                    let n = (raw[i] as u32) << 16;
+                    out.push(T[((n >> 18) & 63) as usize] as char);
+                    out.push(T[((n >> 12) & 63) as usize] as char);
+                } else if rem == 2 {
+                    let n = ((raw[i] as u32) << 16) | ((raw[i + 1] as u32) << 8);
+                    out.push(T[((n >> 18) & 63) as usize] as char);
+                    out.push(T[((n >> 12) & 63) as usize] as char);
+                    out.push(T[((n >> 6) & 63) as usize] as char);
+                }
+                out
+            };
+            let hdr = b64(br#"{"alg":"RS256","typ":"JWT"}"#);
+            let payload = json!({
+                "exp": exp,
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": account_id,
+                    "chatgpt_data_residency": residency
+                }
+            })
+            .to_string();
+            let sig = b64(&sha2::Sha256::digest(payload.as_bytes()));
+            format!("{hdr}.{}.{sig}", b64(payload.as_bytes()))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("openai-oauth.json");
+        let far_future = chrono::Utc::now().timestamp() + 3600;
+        let jwt_v1 = fake_jwt("acct_initial", "us", far_future);
+        let jwt_v2 = fake_jwt("acct_rotated", "eu", far_future + 3600);
+
+        save_credentials_atomic(
+            &auth_file,
+            &StoredOAuthCredentials {
+                version: 1,
+                access_token: jwt_v1.clone(),
+                refresh_token: "rt_v1".to_string(),
+                expires_at: Some(far_future),
+                account_id: Some("acct_initial".to_string()),
+                residency: Some("us".to_string()),
+                last_refresh: None,
+            },
+        )
+        .unwrap();
+
+        // Mock OAuth token server: rotates rt_v1 -> jwt_v2 + rt_v2 once.
+        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_addr = token_listener.local_addr().unwrap();
+        let jwt_v2_for_token = jwt_v2.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = token_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("refresh_token=rt_v1"), "{req}");
+            let body = json!({
+                "access_token": jwt_v2_for_token,
+                "refresh_token": "rt_v2",
+                "expires_in": 3600
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        // Mock Codex Responses server: rejects first call with 401, succeeds on second call.
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let seen_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let hdr_clone = seen_headers.clone();
+        let body_clone = seen_bodies.clone();
+        let sse_ok = stream_of("response.completed", MESSAGE);
+        tokio::spawn(async move {
+            for (status, ctype, reply_body) in [
+                (
+                    401u16,
+                    "application/json",
+                    r#"{"detail":"token revoked"}"#.to_string(),
+                ),
+                (200u16, "text/event-stream", sse_ok),
+            ] {
+                let (mut sock, _) = api_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let mut n = 0;
+                let (head, body_str) = loop {
+                    n += sock.read(&mut buf[n..]).await.unwrap();
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if let Some((head, tail)) = text.split_once("\r\n\r\n") {
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if tail.len() >= len {
+                            break (head.to_ascii_lowercase(), tail[..len].to_string());
+                        }
+                    }
+                };
+                hdr_clone.lock().unwrap().push(head);
+                body_clone
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&body_str).unwrap());
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply_body}",
+                    reply_body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+
+        let manager = Arc::new(
+            OpenAiOAuthManager::new_unshared(
+                auth_file,
+                format!("http://{token_addr}/oauth/token"),
+                "app_test_client".to_string(),
+            )
+            .unwrap(),
+        );
+        let client = OpenAiResponsesClient::with_oauth(
+            format!("http://{api_addr}/backend-api/codex"),
+            "gpt-5.4".to_string(),
+            400_000,
+            Some(16_000),
+            30,
+            Some("medium".to_string()),
+            None,
+            manager,
+        )
+        .unwrap()
+        .with_extra_headers(&std::collections::BTreeMap::from([(
+            "originator".to_string(),
+            "chassis".to_string(),
+        )]))
+        .unwrap();
+
+        let (resp, delivery) = client
+            .generate_content_stream(sample_request(), &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(delivery, Delivery::Streamed);
+        assert!(resp.content.is_some());
+
+        let headers = seen_headers.lock().unwrap();
+        assert_eq!(headers.len(), 2);
+        assert!(headers[0].contains(&format!(
+            "authorization: bearer {}",
+            jwt_v1.to_ascii_lowercase()
+        )));
+        assert!(headers[0].contains("chatgpt-account-id: acct_initial"));
+        assert!(headers[0].contains("x-openai-internal-codex-residency: us"));
+        assert!(headers[0].contains("originator: chassis"));
+        assert!(headers[0].contains("user-agent: sashiko/"));
+
+        assert!(headers[1].contains(&format!(
+            "authorization: bearer {}",
+            jwt_v2.to_ascii_lowercase()
+        )));
+        assert!(headers[1].contains("chatgpt-account-id: acct_rotated"));
+        assert!(headers[1].contains("x-openai-internal-codex-residency: eu"));
+
+        let bodies = seen_bodies.lock().unwrap();
+        assert!(bodies[0].get("max_output_tokens").is_none());
+        assert_eq!(bodies[0]["stream"], true);
+        assert_eq!(bodies[0]["store"], false);
     }
 }

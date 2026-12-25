@@ -21,15 +21,8 @@ fn settings(provider: &str, base_url: String, api: &str) -> AiSettings {
         base_url: Some(base_url.clone()),
         context_window_size: Some(8192),
         max_tokens: Some(128),
-        effort: None,
-        send_reasoning_content: false,
-        extra_headers: Default::default(),
-        session_affinity_header: None,
-        extra_body: Default::default(),
-        send_empty_tool_call_content: false,
         api: Some(api.to_string()),
-        service_tier: None,
-        stream: false,
+        ..Default::default()
     });
     AiSettings {
         provider: if provider == "claude" {
@@ -241,7 +234,10 @@ fn settings_key_outranks_the_environment_but_an_argument_outranks_settings() -> 
 #[tokio::test]
 async fn explicit_extra_headers_reach_the_wire_for_http_providers() -> Result<()> {
     let headers = std::collections::BTreeMap::from([
-        ("x-opencode-session".to_string(), "chassis-session".to_string()),
+        (
+            "x-opencode-session".to_string(),
+            "chassis-session".to_string(),
+        ),
         ("X-Tenant".to_string(), "corp".to_string()),
     ]);
     for (provider, api, suffix) in [

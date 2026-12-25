@@ -654,15 +654,51 @@ where
             }
             Ok(())
         }
-        "openai" => {
+        "openai" | "openai-codex" => {
             let compat_cfg = ai.openai_compat.as_ref();
+            let is_oauth = ai.provider.eq_ignore_ascii_case("openai-codex")
+                || compat_cfg.is_some_and(|c| c.auth == crate::settings::OpenAiAuthMode::Oauth);
+            if is_oauth {
+                let has_extra_headers = compat_cfg.is_some_and(|s| !s.extra_headers.is_empty());
+                if has_extra_headers {
+                    return Ok(());
+                }
+                let env_path = env(openai_oauth::OPENAI_OAUTH_FILE_ENV)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from);
+                let oauth_path = compat_cfg
+                    .and_then(|c| c.oauth_file.clone())
+                    .or(env_path)
+                    .or_else(|| {
+                        crate::utils::state_home()
+                            .ok()
+                            .map(|dir| dir.join("sashiko").join("openai-oauth.json"))
+                    });
+                match oauth_path {
+                    Some(path) if path.is_file() => return Ok(()),
+                    Some(path) => {
+                        return Err(openai_common::OpenAiCompatError::AuthenticationError(format!(
+                            "OpenAI OAuth credentials not found at {}. Run 'sashiko auth login' (or set OPENAI_OAUTH_FILE).",
+                            path.display()
+                        ))
+                        .into());
+                    }
+                    None => {
+                        return Err(openai_common::OpenAiCompatError::AuthenticationError(
+                            "OpenAI OAuth credentials path could not be resolved. Set [ai.openai_compat] oauth_file or OPENAI_OAUTH_FILE.".to_string(),
+                        )
+                        .into());
+                    }
+                }
+            }
             let has_key =
                 non_empty_env(&env, "OPENAI_API_KEY") || non_empty_env(&env, "LLM_API_KEY");
             let has_custom_base_url = non_empty_opt(compat_cfg.and_then(|s| s.base_url.as_deref()));
             let has_extra_headers = compat_cfg.is_some_and(|s| !s.extra_headers.is_empty());
             if !has_key && !has_custom_base_url && !has_extra_headers {
                 return Err(openai_common::OpenAiCompatError::AuthenticationError(
-                    "OpenAI API key is not set. Set OPENAI_API_KEY (or LLM_API_KEY), or configure [ai.openai_compat] base_url or extra_headers.".to_string(),
+                    "OpenAI API key is not set. Set OPENAI_API_KEY (or LLM_API_KEY), or configure [ai.openai_compat] base_url, extra_headers, or auth = \"oauth\".".to_string(),
                 )
                 .into());
             }
@@ -1159,8 +1195,15 @@ pub fn create_provider_from_ai_with_options(
         }
         #[cfg(not(feature = "bedrock"))]
         "bedrock" => bail!("bedrock provider requires the 'bedrock' feature"),
-        "openai" | "openai-compatible" => {
+        "openai" | "openai-compatible" | "openai-codex" => {
             let compat = ai.openai_compat.as_ref();
+            let is_codex_provider = ai.provider.eq_ignore_ascii_case("openai-codex");
+            let auth_mode = if is_codex_provider {
+                crate::settings::OpenAiAuthMode::Oauth
+            } else {
+                compat.map(|c| c.auth).unwrap_or_default()
+            };
+            let is_oauth = auth_mode == crate::settings::OpenAiAuthMode::Oauth;
 
             let context_window = compat
                 .and_then(|c| c.context_window_size)
@@ -1176,8 +1219,11 @@ pub fn create_provider_from_ai_with_options(
             // Refusing here beats sending it to an endpoint that may reject
             // the request, and beats dropping it, which would bill the
             // standard tier while the config promises flex.
-            if service_tier.is_some() && !ai.provider.eq_ignore_ascii_case("openai") {
-                bail!("service_tier requires provider = \"openai\"");
+            if service_tier.is_some()
+                && !ai.provider.eq_ignore_ascii_case("openai")
+                && !is_codex_provider
+            {
+                bail!("service_tier requires provider = \"openai\" or \"openai-codex\"");
             }
             if service_tier == Some(crate::settings::ServiceTier::Flex)
                 && ai.api_timeout_secs < FLEX_MIN_TIMEOUT_SECS
@@ -1188,16 +1234,29 @@ pub fn create_provider_from_ai_with_options(
                 );
             }
 
+            if is_oauth && api_key.is_some_and(|k| !k.trim().is_empty()) {
+                bail!(
+                    "OpenAI subscription OAuth cannot be combined with an explicit api_key; unset api_key or set auth = \"api_key\""
+                );
+            }
+
             // The endpoint the settings name, rather than the provider name,
             // decides the transport: both provider values reach the same
-            // vendor and read the same settings block.
+            // vendor and read the same settings block. Subscription OAuth
+            // speaks only the Responses API.
+            let default_api = if is_oauth { "responses" } else { "chat" };
             let api = compat
                 .and_then(|c| c.api.as_deref())
-                .unwrap_or("chat")
+                .unwrap_or(default_api)
                 .to_lowercase();
 
             match api.as_str() {
                 "chat" => {
+                    if is_oauth {
+                        bail!(
+                            "OpenAI subscription OAuth supports only api = \"responses\"; unset api or set api = \"responses\""
+                        );
+                    }
                     let provider_type = match ai.provider.to_lowercase().as_str() {
                         "openai" => openai::OpenAiProviderType::OpenAi,
                         _ => openai::OpenAiProviderType::OpenAiCompatible,
@@ -1266,21 +1325,53 @@ pub fn create_provider_from_ai_with_options(
                         }
                     }
 
-                    let base_url = compat
-                        .and_then(|c| c.base_url.clone())
-                        .unwrap_or_else(openai_responses::OpenAiResponsesClient::default_base_url);
-
-                    let mut client = openai_responses::OpenAiResponsesClient::with_api_key(
-                        base_url,
-                        ai.model.clone(),
-                        context_window,
-                        max_tokens,
-                        ai.api_timeout_secs,
-                        effort,
-                        service_tier,
-                        api_key,
-                    )?
-                    .with_stream(compat.is_some_and(|c| c.stream));
+                    let mut client = if is_oauth {
+                        let base_url = compat
+                            .and_then(|c| c.base_url.clone())
+                            .unwrap_or_else(|| openai_oauth::CODEX_RESPONSES_BASE_URL.to_string());
+                        let oauth_file = openai_oauth::resolve_oauth_file(
+                            compat.and_then(|c| c.oauth_file.as_deref()),
+                            "sashiko",
+                        )?;
+                        let token_url = compat
+                            .and_then(|c| c.oauth_token_url.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(openai_oauth::DEFAULT_OAUTH_TOKEN_URL)
+                            .to_string();
+                        let oauth = openai_oauth::OpenAiOAuthManager::shared_with_endpoint(
+                            oauth_file,
+                            token_url,
+                            openai_oauth::CODEX_OAUTH_CLIENT_ID.to_string(),
+                        )?;
+                        let oauth_max_tokens = compat.and_then(|c| c.max_tokens).filter(|&n| n > 0);
+                        openai_responses::OpenAiResponsesClient::with_oauth(
+                            base_url,
+                            ai.model.clone(),
+                            context_window,
+                            oauth_max_tokens,
+                            ai.api_timeout_secs,
+                            effort,
+                            service_tier,
+                            oauth,
+                        )?
+                        .with_stream(compat.map(|c| c.stream).unwrap_or(true))
+                    } else {
+                        let base_url = compat.and_then(|c| c.base_url.clone()).unwrap_or_else(
+                            openai_responses::OpenAiResponsesClient::default_base_url,
+                        );
+                        openai_responses::OpenAiResponsesClient::with_api_key(
+                            base_url,
+                            ai.model.clone(),
+                            context_window,
+                            max_tokens,
+                            ai.api_timeout_secs,
+                            effort,
+                            service_tier,
+                            api_key,
+                        )?
+                        .with_stream(compat.is_some_and(|c| c.stream))
+                    };
                     if !extra_headers.is_empty() {
                         client = client.with_extra_headers(extra_headers)?;
                     }
@@ -2197,18 +2288,8 @@ mod tests {
         settings.ai.model = "gpt-5.4".to_string();
 
         let compat = |api: Option<&str>| crate::settings::OpenAiCompatSettings {
-            base_url: None,
-            context_window_size: None,
-            max_tokens: None,
-            effort: None,
-            send_reasoning_content: false,
-            extra_headers: Default::default(),
-            extra_body: Default::default(),
-            send_empty_tool_call_content: false,
             api: api.map(str::to_string),
-            service_tier: None,
-            stream: false,
-            session_affinity_header: None,
+            ..Default::default()
         };
 
         settings.ai.openai_compat = Some(compat(None));
@@ -2286,18 +2367,9 @@ mod tests {
         settings.ai.model = "gpt-5.4".to_string();
         for api in ["chat", "responses"] {
             settings.ai.openai_compat = Some(crate::settings::OpenAiCompatSettings {
-                base_url: None,
-                context_window_size: None,
-                max_tokens: None,
-                effort: None,
-                send_reasoning_content: false,
-                extra_headers: Default::default(),
-                extra_body: Default::default(),
-                send_empty_tool_call_content: false,
                 api: Some(api.to_string()),
                 service_tier: Some(crate::settings::ServiceTier::Flex),
-                stream: false,
-                session_affinity_header: None,
+                ..Default::default()
             });
 
             settings.ai.provider = "openai".to_string();
@@ -2326,18 +2398,8 @@ mod tests {
         settings.ai.model = "gpt-5.4".to_string();
 
         let compat = crate::settings::OpenAiCompatSettings {
-            base_url: None,
-            context_window_size: None,
-            max_tokens: None,
-            effort: None,
-            send_reasoning_content: false,
-            extra_headers: Default::default(),
-            extra_body: Default::default(),
-            send_empty_tool_call_content: false,
             api: Some("responses".to_string()),
-            service_tier: None,
-            stream: false,
-            session_affinity_header: None,
+            ..Default::default()
         };
 
         let mut with_headers = compat.clone();
@@ -2611,5 +2673,59 @@ mod tests {
         let budget_err: anyhow::Error =
             crate::worker::prompts::ReviewError::BudgetExceeded("timeout".to_string()).into();
         assert!(is_non_retryable_review_error(&budget_err));
+    }
+
+    #[test]
+    fn test_openai_codex_and_oauth_provider_wiring_and_validation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let oauth_file = dir.path().join("openai-oauth.json");
+
+        let mut settings = Settings::new()?;
+        settings.ai.provider = "openai-codex".to_string();
+        settings.ai.model = "gpt-5.4".to_string();
+        settings.ai.openai_compat = Some(crate::settings::OpenAiCompatSettings {
+            oauth_file: Some(oauth_file.clone()),
+            ..Default::default()
+        });
+
+        // Missing OAuth file fails upfront credential validation with an actionable hint.
+        let missing_err = validate_provider_credentials_with(&settings.ai, |_| None, false)
+            .expect_err("missing oauth file must fail validation");
+        assert!(missing_err.to_string().contains("sashiko auth login"));
+
+        // Once credentials exist on disk, validation passes and provider builds cleanly.
+        openai_oauth::save_credentials_atomic(
+            &oauth_file,
+            &openai_oauth::StoredOAuthCredentials {
+                version: 1,
+                access_token: "tok".to_string(),
+                refresh_token: "rt".to_string(),
+                expires_at: None,
+                account_id: None,
+                residency: None,
+                last_refresh: None,
+            },
+        )?;
+        validate_provider_credentials_with(&settings.ai, |_| None, false)?;
+        let codex_provider = create_provider(&settings)?;
+        let id = codex_provider.cache_identity();
+        assert!(id.contains("api=responses"), "{id}");
+        assert!(id.contains("auth=oauth"), "{id}");
+        assert!(
+            id.contains("https://chatgpt.com/backend-api/codex/responses"),
+            "{id}"
+        );
+        assert!(
+            !id.contains("max_tokens="),
+            "codex mode omits max_tokens: {id}"
+        );
+
+        // Combining OAuth mode with api = "chat" or an explicit api_key is rejected.
+        let mut chat_compat = settings.ai.openai_compat.clone().unwrap();
+        chat_compat.api = Some("chat".to_string());
+        assert!(create_provider(&settings.with_compat(chat_compat)).is_err());
+        assert!(create_provider_from_ai_with_key(&settings.ai, Some("sk-conflict")).is_err());
+
+        Ok(())
     }
 }

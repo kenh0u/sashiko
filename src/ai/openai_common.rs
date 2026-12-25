@@ -120,6 +120,16 @@ pub fn build_http_client_with_key(api_timeout_secs: u64, api_key: Option<&str>) 
         .context("Failed to build the OpenAI HTTP client")
 }
 
+/// Builds an HTTP client with no default `Authorization` header so dynamic
+/// OAuth transports never inherit a stray `OPENAI_API_KEY` from the process
+/// environment.
+pub fn build_bare_http_client(api_timeout_secs: u64) -> Result<Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(api_timeout_secs))
+        .build()
+        .context("Failed to build the OpenAI OAuth HTTP client")
+}
+
 /// Normalize a base URL so it always ends with `endpoint_path`.
 ///
 /// LM Studio and other OpenAI-compatible servers document the base URL as
@@ -150,10 +160,42 @@ pub fn normalize_base_url(url: &str, endpoint_path: &str) -> Result<String> {
         "" => endpoint_path.to_string(),
         "/v1" => format!("/v1{endpoint_path}"),
         "/api/v1" => format!("/api/v1{endpoint_path}"),
+        "/backend-api" | "/backend-api/codex" | "/backend-api/codex/v1"
+            if endpoint_path == "/responses" =>
+        {
+            format!("/backend-api/codex{endpoint_path}")
+        }
         _ => return Err(anyhow::anyhow!("Invalid OpenAI url {}", url)),
     };
 
     Ok(format!("{base}{path}"))
+}
+
+/// Whether `url` targets the ChatGPT / Codex subscription backend
+/// (`chatgpt.com/backend-api/...`), which speaks a stricter subset of the
+/// Responses wire format (no `max_output_tokens`, typed content parts,
+/// mandatory `instructions`, and stateless replayed reasoning items).
+pub fn is_codex_subscription_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, tail)) => (authority, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = host
+        .split_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host)
+        .to_ascii_lowercase();
+    (host == "chatgpt.com" || host.ends_with(".chatgpt.com")) && path.starts_with("/backend-api")
 }
 
 /// The tier a response reports when it differs from the configured one.
@@ -232,6 +274,57 @@ fn strip_temperature(body: &mut Value) -> bool {
         .is_some()
 }
 
+/// Whether an error is a Responses endpoint (such as ChatGPT / Codex
+/// subscription backend or a strict proxy) refusing `max_output_tokens` as an
+/// unsupported or unknown parameter. Range validation errors (such as a minimum
+/// token count) are deliberately not matched so invalid budgets still surface.
+pub fn rejects_max_output_tokens_parameter(error: &OpenAiCompatError) -> bool {
+    let OpenAiCompatError::ApiError(status, body) = error else {
+        return false;
+    };
+    if !matches!(
+        *status,
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return false;
+    }
+
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let detail = parsed.as_ref().map(|value| &value["error"]);
+    let param = detail.and_then(|value| value["param"].as_str());
+    let kind = detail.and_then(|value| value["type"].as_str());
+    let code = detail.and_then(|value| value["code"].as_str());
+    let message = detail
+        .and_then(|value| value["message"].as_str())
+        .or_else(|| parsed.as_ref().and_then(|value| value["detail"].as_str()))
+        .unwrap_or(body)
+        .to_ascii_lowercase();
+
+    let mentions_unsupported = message.contains("unsupported parameter")
+        || message.contains("unknown parameter")
+        || message.contains("unrecognized")
+        || message.contains("not supported")
+        || message.contains("does not support")
+        || message.contains("extra inputs are not permitted")
+        || message.contains("unexpected field");
+
+    if param == Some("max_output_tokens")
+        && (code == Some("unsupported_parameter")
+            || code == Some("unknown_parameter")
+            || (kind == Some("invalid_request_error") && mentions_unsupported))
+    {
+        return true;
+    }
+
+    message.contains("max_output_tokens") && mentions_unsupported
+}
+
+fn strip_max_output_tokens(body: &mut Value) -> bool {
+    body.as_object_mut()
+        .and_then(|fields| fields.remove("max_output_tokens"))
+        .is_some()
+}
+
 /// Whether a 429 body reports an exhausted account rather than a rate
 /// limit.  Both arrive as 429; only the body separates them.  Match on
 /// `error.type`, which has named this condition across several wordings
@@ -274,20 +367,60 @@ pub async fn post_json<T: DeserializeOwned>(
     stream: Option<NewAssembler>,
     on_delta: Option<DeltaSink<'_>>,
 ) -> Result<(T, bool), OpenAiCompatError> {
+    post_json_with_fallbacks(
+        client,
+        url,
+        headers,
+        body,
+        temperature_unsupported,
+        None,
+        stream,
+        on_delta,
+    )
+    .await
+}
+
+/// [`post_json`] with an optional memoized `max_output_tokens_unsupported`
+/// fallback for Responses endpoints that reject `max_output_tokens`.
+#[allow(clippy::too_many_arguments)]
+pub async fn post_json_with_fallbacks<T: DeserializeOwned>(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+    body: &mut Value,
+    temperature_unsupported: &AtomicBool,
+    max_output_tokens_unsupported: Option<&AtomicBool>,
+    stream: Option<NewAssembler>,
+    on_delta: Option<DeltaSink<'_>>,
+) -> Result<(T, bool), OpenAiCompatError> {
     if temperature_unsupported.load(Ordering::Relaxed) {
         strip_temperature(body);
     }
+    if max_output_tokens_unsupported.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        strip_max_output_tokens(body);
+    }
     let nothing = |_| {};
     let on_delta = on_delta.unwrap_or(&nothing);
-    match post_json_once(client, url, headers, body, stream, on_delta).await {
-        Err(ref error) if rejects_temperature_parameter(error) && strip_temperature(body) => {
-            tracing::debug!(
-                "{url} takes only the default temperature; resending without the field"
-            );
-            temperature_unsupported.store(true, Ordering::Relaxed);
-            post_json_once(client, url, headers, body, stream, on_delta).await
+    loop {
+        match post_json_once(client, url, headers, body, stream, on_delta).await {
+            Err(ref error) if rejects_temperature_parameter(error) && strip_temperature(body) => {
+                tracing::debug!(
+                    "{url} takes only the default temperature; resending without the field"
+                );
+                temperature_unsupported.store(true, Ordering::Relaxed);
+            }
+            Err(ref error)
+                if max_output_tokens_unsupported.is_some()
+                    && rejects_max_output_tokens_parameter(error)
+                    && strip_max_output_tokens(body) =>
+            {
+                tracing::debug!("{url} rejects max_output_tokens; resending without the field");
+                if let Some(flag) = max_output_tokens_unsupported {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+            other => return other,
         }
-        other => other,
     }
 }
 
@@ -811,5 +944,87 @@ pub(crate) mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn test_codex_subscription_url_detection_and_normalization() {
+        assert_eq!(
+            normalize_base_url("https://chatgpt.com/backend-api", "/responses").unwrap(),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            normalize_base_url("https://chatgpt.com/backend-api/codex", "/responses").unwrap(),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            normalize_base_url("https://chatgpt.com/backend-api/codex/", "/responses").unwrap(),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            normalize_base_url(
+                "https://chatgpt.com/backend-api/codex/responses",
+                "/responses"
+            )
+            .unwrap(),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        // Chat completions are never served under /backend-api/codex.
+        assert!(normalize_base_url("https://chatgpt.com/backend-api/codex", CHAT).is_err());
+
+        assert!(is_codex_subscription_url(
+            "https://chatgpt.com/backend-api/codex/responses"
+        ));
+        assert!(is_codex_subscription_url(
+            "https://ab.chatgpt.com:443/backend-api/codex/responses"
+        ));
+        assert!(!is_codex_subscription_url(
+            "https://api.openai.com/v1/responses"
+        ));
+        assert!(!is_codex_subscription_url(
+            "https://evilchatgpt.com/backend-api/codex/responses"
+        ));
+        assert!(!is_codex_subscription_url(
+            "https://chatgpt.com.evil.example/backend-api/codex/responses"
+        ));
+    }
+
+    #[test]
+    fn test_rejects_max_output_tokens_parameter_matches_only_unsupported_refusals() {
+        let openai_shape = OpenAiCompatError::ApiError(
+            reqwest::StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": {
+                    "message": "Unsupported parameter: 'max_output_tokens' is not supported with this model.",
+                    "type": "invalid_request_error",
+                    "param": "max_output_tokens",
+                    "code": "unsupported_parameter"
+                }
+            })
+            .to_string(),
+        );
+        assert!(rejects_max_output_tokens_parameter(&openai_shape));
+
+        let codex_detail_shape = OpenAiCompatError::ApiError(
+            reqwest::StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "detail": "Extra inputs are not permitted: max_output_tokens"
+            })
+            .to_string(),
+        );
+        assert!(rejects_max_output_tokens_parameter(&codex_detail_shape));
+
+        let range_error = OpenAiCompatError::ApiError(
+            reqwest::StatusCode::BAD_REQUEST,
+            serde_json::json!({
+                "error": {
+                    "message": "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16, but got 1.",
+                    "type": "invalid_request_error",
+                    "param": "max_output_tokens",
+                    "code": "integer_below_min_value"
+                }
+            })
+            .to_string(),
+        );
+        assert!(!rejects_max_output_tokens_parameter(&range_error));
     }
 }

@@ -1012,7 +1012,10 @@ pub fn extra_headers_from_env(
         .collect()
 }
 
-pub(crate) fn build_user_content(text: Option<String>, images: Vec<crate::ai::AiImage>) -> Option<OpenAiContent> {
+pub(crate) fn build_user_content(
+    text: Option<String>,
+    images: Vec<crate::ai::AiImage>,
+) -> Option<OpenAiContent> {
     if images.is_empty() {
         return text.map(OpenAiContent::Text);
     }
@@ -1047,10 +1050,7 @@ pub(crate) fn build_tool_image_parts(images: Vec<crate::ai::AiImage>) -> Vec<Val
     parts
 }
 
-fn flush_tool_images(
-    messages: &mut Vec<OpenAiMessage>,
-    pending: &mut Vec<crate::ai::AiImage>,
-) {
+fn flush_tool_images(messages: &mut Vec<OpenAiMessage>, pending: &mut Vec<crate::ai::AiImage>) {
     if pending.is_empty() {
         return;
     }
@@ -1459,7 +1459,10 @@ mod tests {
             Some(OpenAiContent::Text("You are helpful.".to_string()))
         );
         assert_eq!(openai_req.messages[1].role, "user");
-        assert_eq!(openai_req.messages[1].content, Some(OpenAiContent::Text("Hello!".to_string())));
+        assert_eq!(
+            openai_req.messages[1].content,
+            Some(OpenAiContent::Text("Hello!".to_string()))
+        );
         assert_eq!(openai_req.temperature, Some(0.7));
         assert_eq!(openai_req.max_tokens, Some(4096));
 
@@ -1838,7 +1841,9 @@ mod tests {
         assert_eq!(openai_req.messages[0].role, "user");
         assert_eq!(
             openai_req.messages[0].content,
-            Some(OpenAiContent::Text("Score this.\nRespond in JSON format.".to_string()))
+            Some(OpenAiContent::Text(
+                "Score this.\nRespond in JSON format.".to_string()
+            ))
         );
         assert_eq!(openai_req.messages.len(), 1);
 
@@ -1919,7 +1924,10 @@ mod tests {
             next_turn.messages[0].content
         );
         assert_eq!(
-            next_turn.messages[1].content.as_ref().and_then(|c| c.as_deref()),
+            next_turn.messages[1]
+                .content
+                .as_ref()
+                .and_then(|c| c.as_deref()),
             Some("Retry as JSON.")
         );
         Ok(())
@@ -1943,7 +1951,10 @@ mod tests {
         assert_eq!(translated.messages[0].role, "system");
         assert_eq!(translated.messages[1].role, "user");
         assert_eq!(
-            translated.messages[1].content.as_ref().and_then(|c| c.as_deref()),
+            translated.messages[1]
+                .content
+                .as_ref()
+                .and_then(|c| c.as_deref()),
             Some("Respond in JSON format.")
         );
         Ok(())
@@ -2063,7 +2074,14 @@ mod tests {
             r#"{"choices": [{"index": 0, "finish_reason": "stop",
                  "message": {"role": "assistant", "content": "Hello!"}}]}"#,
         )?;
-        assert_eq!(resp.choices[0].message.content.as_ref().and_then(|c| c.as_deref()), Some("Hello!"));
+        assert_eq!(
+            resp.choices[0]
+                .message
+                .content
+                .as_ref()
+                .and_then(|c| c.as_deref()),
+            Some("Hello!")
+        );
         assert_eq!(resp.usage.prompt_tokens, 0);
         assert_eq!(resp.usage.total_tokens, 0);
 
@@ -2634,17 +2652,8 @@ mod tests {
         settings.ai.model = "test-model".to_string();
         settings.ai.openai_compat = Some(crate::settings::OpenAiCompatSettings {
             base_url: Some(base_url),
-            context_window_size: None,
-            max_tokens: None,
-            effort: None,
-            send_reasoning_content: false,
-            extra_headers: Default::default(),
             session_affinity_header: Some("x-session-affinity".to_string()),
-            extra_body: Default::default(),
-            send_empty_tool_call_content: false,
-            api: None,
-            service_tier: None,
-            stream: false,
+            ..Default::default()
         });
         let provider = crate::ai::create_provider(&settings)?;
 
@@ -3645,14 +3654,23 @@ mod tests {
         assert_eq!(msgs[0]["role"], "user");
         assert_eq!(msgs[0]["content"][0]["type"], "text");
         assert_eq!(msgs[0]["content"][1]["type"], "image_url");
-        assert_eq!(msgs[0]["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(
+            msgs[0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
         // role: tool must remain text-only
         assert_eq!(msgs[2]["role"], "tool");
         assert_eq!(msgs[2]["content"], "image ok");
         // flushed as subsequent user message
         assert_eq!(msgs[3]["role"], "user");
-        assert_eq!(msgs[3]["content"][0]["text"], "Attached image(s) from tool result:");
-        assert_eq!(msgs[3]["content"][1]["image_url"]["url"], "data:image/png;base64,BBBB");
+        assert_eq!(
+            msgs[3]["content"][0]["text"],
+            "Attached image(s) from tool result:"
+        );
+        assert_eq!(
+            msgs[3]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,BBBB"
+        );
         Ok(())
     }
 }

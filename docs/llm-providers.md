@@ -498,6 +498,31 @@ whatever the origin. A run whose effort that layer substitutes fails
 rather than record a review at an effort other than the one configured.
 Leave the setting unset to accept the account default.
 
+## OpenAI Subscription OAuth (ChatGPT / Codex HTTP)
+
+Speaks directly to OpenAI's subscription Responses endpoint
+(`https://chatgpt.com/backend-api/codex/responses`) over HTTPS using your
+ChatGPT Plus, Pro, Team, or Enterprise subscription OAuth grant -- without
+spawning a `codex` CLI child process per turn, so Sashiko's native git
+toolbox and streaming work directly.
+
+**Sign in once:**
+
+```bash
+sashiko auth login          # headless device code (or browser PKCE with --browser)
+sashiko auth status         # inspect isolated token path, account ID, and expiry
+```
+
+Tokens are stored in `$XDG_STATE_HOME/sashiko/openai-oauth.json` (`0600`),
+completely isolated from `~/.codex/auth.json` so single-use refresh token
+rotation never collides with a running `codex` CLI session.
+
+**Apply the example config:**
+
+```bash
+cp docs/examples/Settings.openai-codex.toml Settings.toml
+```
+
 ## Devin CLI
 
 Sashiko can use a local [Devin for Terminal](https://cli.devin.ai/) install as

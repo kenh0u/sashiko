@@ -415,6 +415,12 @@ pub(crate) fn write_credentials_atomic_blocking(
     file_stamp(path).context("OAuth credential file disappeared immediately after write")
 }
 
+/// Atomically writes `creds` to `path` with `0600` permissions (`fsync` +
+/// sibling rename).
+pub fn save_credentials_atomic(path: &Path, creds: &StoredOAuthCredentials) -> Result<()> {
+    write_credentials_atomic_blocking(path, creds).map(|_| ())
+}
+
 pub(crate) fn read_credentials_blocking(
     path: &Path,
 ) -> Result<Option<(StoredOAuthCredentials, FileStamp)>> {

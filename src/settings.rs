@@ -534,7 +534,20 @@ pub struct VertexSettings {
     pub effort: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+/// Authentication scheme for OpenAI transports.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiAuthMode {
+    /// Static bearer API key (`OPENAI_API_KEY`, `LLM_API_KEY`, or caller key).
+    #[default]
+    #[serde(alias = "api-key", alias = "apikey")]
+    ApiKey,
+    /// Rotating OAuth 2.0 grant for ChatGPT / Codex subscription endpoints.
+    #[serde(alias = "chatgpt", alias = "codex", alias = "subscription")]
+    Oauth,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 #[allow(unused)]
 pub struct OpenAiCompatSettings {
@@ -602,6 +615,18 @@ pub struct OpenAiCompatSettings {
     /// cutting off long generations. Off by default.
     #[serde(default)]
     pub stream: bool,
+    /// Authentication mode: `"api_key"` (default) or `"oauth"` for ChatGPT /
+    /// Codex subscription grants.
+    #[serde(default)]
+    pub auth: OpenAiAuthMode,
+    /// Path to the isolated `0600` OAuth token file when `auth = "oauth"`.
+    /// Overrides `OPENAI_OAUTH_FILE` and the XDG state default.
+    #[serde(default)]
+    pub oauth_file: Option<PathBuf>,
+    /// Optional OAuth token exchange/refresh URL override when `auth = "oauth"`
+    /// (defaults to `https://auth.openai.com/oauth/token`).
+    #[serde(default)]
+    pub oauth_token_url: Option<String>,
 }
 
 /// OpenAI processing tier. The set is fixed by the API rather than by the

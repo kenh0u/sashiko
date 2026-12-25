@@ -1,0 +1,22 @@
+# OpenAI ChatGPT / Codex subscription over HTTPS (no API key, no codex CLI
+# subprocess). Sign in once before running sashiko review:
+#
+#   sashiko auth login          # device code flow (works over SSH)
+#   sashiko auth login --browser
+#   sashiko auth status
+#
+# Credentials live in $XDG_STATE_HOME/sashiko/openai-oauth.json (0600),
+# isolated from ~/.codex/auth.json so single-use refresh token rotation
+# cannot invalidate a concurrent codex CLI session.
+
+[ai]
+provider = "openai-codex"
+model = "gpt-5.4"
+
+[ai.openai_compat]
+effort = "medium"              # "low", "medium", "high", "xhigh"
+# context_window_size = 272000
+# oauth_file = "/custom/path/openai-oauth.json"  # else $OPENAI_OAUTH_FILE or XDG state
+
+[review]
+concurrency = 4
