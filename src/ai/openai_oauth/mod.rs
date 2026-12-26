@@ -470,28 +470,68 @@ pub(crate) fn ensure_private_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn acquire_lock_file_blocking(lock_path: &Path, timeout: Duration) -> Result<File> {
+/// Why the cross-process lock is not held.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum LockError {
+    /// No lock file exists and the directory does not let this process create
+    /// one, so no peer sharing the directory can be holding it either.
+    #[error("{0:#}")]
+    Uncreatable(anyhow::Error),
+    /// A peer may hold the lock: the wait timed out, or the lock file could
+    /// not be opened or locked.  Spending the single-use refresh token now
+    /// could replay one the peer is already exchanging.
+    #[error("{0:#}")]
+    NotAcquired(anyhow::Error),
+}
+
+impl LockError {
+    fn from_create_failure(err: anyhow::Error) -> Self {
+        let unwritable = err
+            .root_cause()
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                )
+            });
+        if unwritable {
+            Self::Uncreatable(err)
+        } else {
+            Self::NotAcquired(err)
+        }
+    }
+}
+
+fn create_lock_file(lock_path: &Path) -> Result<File> {
+    ensure_private_parent(lock_path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let created = opts
+        .open(lock_path)
+        .with_context(|| format!("Failed to create OAuth lock file {}", lock_path.display()))?;
+    set_mode(lock_path, 0o600);
+    Ok(created)
+}
+
+pub(crate) fn acquire_lock_file_blocking(
+    lock_path: &Path,
+    timeout: Duration,
+) -> std::result::Result<File, LockError> {
     let file = match OpenOptions::new().read(true).write(true).open(lock_path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            ensure_private_parent(lock_path)?;
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true).create(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let created = opts.open(lock_path).with_context(|| {
-                format!("Failed to open OAuth lock file {}", lock_path.display())
-            })?;
-            set_mode(lock_path, 0o600);
-            created
+            create_lock_file(lock_path).map_err(LockError::from_create_failure)?
         }
         Err(err) => {
-            return Err(err).with_context(|| {
-                format!("Failed to open OAuth lock file {}", lock_path.display())
-            });
+            return Err(LockError::NotAcquired(anyhow::Error::new(err).context(
+                format!("Failed to open OAuth lock file {}", lock_path.display()),
+            )));
         }
     };
     let deadline = Instant::now() + timeout;
@@ -502,18 +542,38 @@ pub(crate) fn acquire_lock_file_blocking(lock_path: &Path, timeout: Duration) ->
                 std::thread::sleep(LOCK_POLL_INTERVAL);
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                bail!(
+                return Err(LockError::NotAcquired(anyhow::anyhow!(
                     "Timed out after {}s waiting for OAuth lock {}",
                     timeout.as_secs(),
                     lock_path.display()
-                );
+                )));
             }
             Err(std::fs::TryLockError::Error(err)) => {
-                return Err(err).with_context(|| {
-                    format!("Failed to lock OAuth lock file {}", lock_path.display())
-                });
+                return Err(LockError::NotAcquired(anyhow::Error::new(err).context(
+                    format!("Failed to lock OAuth lock file {}", lock_path.display()),
+                )));
             }
         }
+    }
+}
+
+/// Takes the cross-process lock for a section that may spend or replace the
+/// stored grant.  `Ok(None)` allows going on under the in-process mutex alone,
+/// which is safe only when the lock file cannot exist.
+fn acquire_refresh_lock_blocking(
+    lock_path: &Path,
+    timeout: Duration,
+) -> std::result::Result<Option<File>, LockError> {
+    match acquire_lock_file_blocking(lock_path, timeout) {
+        Ok(file) => Ok(Some(file)),
+        Err(LockError::Uncreatable(err)) => {
+            tracing::debug!(
+                "{}Continuing without the OAuth lock file: {err:#}",
+                crate::ai::get_log_prefix()
+            );
+            Ok(None)
+        }
+        Err(err @ LockError::NotAcquired(_)) => Err(err),
     }
 }
 
@@ -654,6 +714,7 @@ struct RefreshCore {
     cached: Mutex<Option<CachedCredentials>>,
     dead_refresh_fingerprints: Mutex<HashSet<String>>,
     refresh_mutex: tokio::sync::Mutex<()>,
+    lock_timeout: Duration,
 }
 
 /// Manages an OpenAI OAuth token store with in-process caching, detached
@@ -705,6 +766,15 @@ impl OpenAiOAuthManager {
     /// Builds an isolated manager instance (used internally and by multi-peer
     /// concurrency tests simulating separate processes in one test binary).
     pub fn new_unshared(auth_file: PathBuf, token_url: String, client_id: String) -> Result<Self> {
+        Self::with_lock_timeout(auth_file, token_url, client_id, LOCK_ACQUIRE_TIMEOUT)
+    }
+
+    fn with_lock_timeout(
+        auth_file: PathBuf,
+        token_url: String,
+        client_id: String,
+        lock_timeout: Duration,
+    ) -> Result<Self> {
         validate_oauth_endpoint_url(&token_url, "OpenAI OAuth token URL")?;
         let auth_file = resolve_canonical_auth_path(&auth_file);
         let http = build_oauth_http_client(REFRESH_HTTP_TIMEOUT_SECS)?;
@@ -717,6 +787,7 @@ impl OpenAiOAuthManager {
                 cached: Mutex::new(None),
                 dead_refresh_fingerprints: Mutex::new(HashSet::new()),
                 refresh_mutex: tokio::sync::Mutex::new(()),
+                lock_timeout,
             }),
         })
     }
@@ -841,8 +912,13 @@ impl RefreshCore {
             StillDirty,
         }
 
+        let lock_timeout = self.lock_timeout;
         let outcome = tokio::task::spawn_blocking(move || {
-            let lock_file = acquire_lock_file_blocking(&lock_path, LOCK_ACQUIRE_TIMEOUT).ok();
+            // A peer holding the lock may be replacing the file right now, so
+            // the unsaved grant stays in memory until the next attempt.
+            let Ok(lock_file) = acquire_refresh_lock_blocking(&lock_path, lock_timeout) else {
+                return FlushOutcome::StillDirty;
+            };
             if let Ok(Some((disk_creds, disk_stamp))) = read_credentials_blocking(&auth_file)
                 && disk_creds.refresh_token != to_flush.refresh_token
                 && replaced_rt.as_deref() != Some(disk_creds.refresh_token.as_str())
@@ -966,25 +1042,12 @@ impl RefreshCore {
         }
 
         let dirty_before_lock = self.dirty_snapshot();
-        let has_dirty = dirty_before_lock.is_some();
         let auth_file = self.auth_file.clone();
         let lock_path = lock_path_for(&auth_file);
+        let lock_timeout = self.lock_timeout;
 
         let (lock_file, disk_loaded) = tokio::task::spawn_blocking(move || {
-            let lock_file = match acquire_lock_file_blocking(&lock_path, LOCK_ACQUIRE_TIMEOUT) {
-                Ok(file) => Some(file),
-                Err(err) => {
-                    // If the parent directory became read-only before `.lock`
-                    // existed, continue under the in-process mutex as long as
-                    // credentials can still be read from memory or disk.
-                    let readable =
-                        has_dirty || matches!(read_credentials_blocking(&auth_file), Ok(Some(_)));
-                    if !readable {
-                        return Err(err);
-                    }
-                    None
-                }
-            };
+            let lock_file = acquire_refresh_lock_blocking(&lock_path, lock_timeout)?;
             let loaded = read_credentials_blocking(&auth_file)?;
             Ok::<_, anyhow::Error>((lock_file, loaded))
         })

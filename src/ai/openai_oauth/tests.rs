@@ -610,6 +610,91 @@ async fn mid_refresh_caller_runtime_teardown_persists_rotated_single_use_token()
     assert_eq!(refresh_token_on_disk(&auth_file), "rt_1");
 }
 
+fn manager_with_lock_timeout(
+    auth_file: &Path,
+    token_url: &str,
+    lock_timeout: Duration,
+) -> OpenAiOAuthManager {
+    OpenAiOAuthManager::with_lock_timeout(
+        auth_file.to_path_buf(),
+        token_url.to_string(),
+        CODEX_OAUTH_CLIENT_ID.to_string(),
+        lock_timeout,
+    )
+    .unwrap()
+}
+
+/// R-2: A peer process that runs out of patience waiting for the file lock
+/// must not send the refresh token its peer is already exchanging.
+#[tokio::test]
+async fn lock_timeout_is_transient_and_never_replays_the_token_a_peer_is_spending() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("openai-oauth.json");
+    save_expired_grant(&auth_file);
+    let held = HeldAnswer::default();
+    let (url, presented) = single_use_token_server(3600, Some(held.clone())).await;
+
+    // Separate managers stand in for separate processes: they share nothing
+    // but the credential file and its lock file.
+    let slow = Arc::new(manager_with_lock_timeout(
+        &auth_file,
+        &url,
+        LOCK_ACQUIRE_TIMEOUT,
+    ));
+    let waiting = manager_with_lock_timeout(&auth_file, &url, Duration::from_millis(50));
+
+    let refreshing = tokio::spawn({
+        let slow = slow.clone();
+        async move { slow.resolve_auth().await }
+    });
+    held.consumed.notified().await;
+
+    let err = waiting.resolve_auth().await.unwrap_err();
+    assert!(
+        matches!(&err, OpenAiCompatError::TransientError(_, msg) if msg.contains("Timed out")),
+        "{err:?}"
+    );
+    assert_eq!(*presented.lock().unwrap(), ["rt_0"]);
+
+    held.release.notify_one();
+    let refreshed = refreshing.await.unwrap().unwrap();
+    assert_eq!(refreshed.access_token, "at_1");
+    let retried = waiting.resolve_auth().await.expect("a retry adopts rt_1");
+    assert_eq!(retried.access_token, "at_1");
+    assert_eq!(*presented.lock().unwrap(), ["rt_0"]);
+}
+
+/// R-2: Saving a grant that an earlier write failure left in memory follows
+/// the same rule: no lock, no write, unless the lock file cannot exist.
+#[cfg(unix)]
+#[tokio::test]
+async fn unsaved_grant_is_not_written_while_a_peer_holds_the_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let auth_file = state_dir.join("openai-oauth.json");
+    save_expired_grant(&auth_file);
+    let (url, presented) = single_use_token_server(3600, None).await;
+    let mgr = manager_with_lock_timeout(&auth_file, &url, Duration::from_millis(50));
+
+    // The lock file cannot be created here, so the refresh goes on without it.
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(mgr.resolve_auth().await.unwrap().access_token, "at_1");
+    assert_eq!(refresh_token_on_disk(&auth_file), "rt_0");
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let peer_lock =
+        acquire_lock_file_blocking(&lock_path_for(&auth_file), Duration::from_millis(50)).unwrap();
+    assert_eq!(mgr.resolve_auth().await.unwrap().access_token, "at_1");
+    assert_eq!(refresh_token_on_disk(&auth_file), "rt_0");
+
+    drop(peer_lock);
+    assert_eq!(mgr.resolve_auth().await.unwrap().access_token, "at_1");
+    assert_eq!(refresh_token_on_disk(&auth_file), "rt_1");
+    assert_eq!(*presented.lock().unwrap(), ["rt_0"]);
+}
+
 /// M-1: If persisting a rotated token fails (e.g. read-only directory),
 /// the manager must retain the dirty rotated grant in memory rather than
 /// discarding it, and flush it to disk once write access recovers.

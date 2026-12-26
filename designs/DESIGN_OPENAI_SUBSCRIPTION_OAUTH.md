@@ -160,6 +160,11 @@ configuration and CLI wiring in **`chassis`** (`egmnt` route/settings mapping
      3. Acquire an exclusive OS file lock (`std::fs::File::try_lock` with
         bounded retry up to `30s`, exceeding the `20s` token HTTP timeout) on
         `<oauth_file>.lock` (mode `0600`) inside `tokio::task::spawn_blocking`.
+        When the wait times out, or the lock file exists but cannot be opened or
+        locked, stop with a `TransientError`: a peer may be spending the same
+        single-use token. Going on under the in-process mutex alone is allowed
+        only when no lock file exists and the directory refuses to create one.
+        Saving a grant kept in memory after a failed write follows the same rule.
      4. While holding `<oauth_file>.lock`, re-read `<oauth_file>` from disk:
         - **Compare-and-Adopt:** If the on-disk `refresh_token` or
           `access_token` differs from the caller's `observed` pair and the
