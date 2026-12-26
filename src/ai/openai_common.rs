@@ -37,8 +37,20 @@ use std::time::Duration;
 pub enum OpenAiCompatError {
     #[error("Rate limit exceeded, retry after {0:?}")]
     RateLimitExceeded(Duration),
-    /// A 429 the endpoint will keep returning until the account is funded.
-    /// It shares a status with the rate limit but not a remedy.
+    /// ChatGPT / Codex subscription window quota (`usage_limit_reached`),
+    /// carrying the plan tier and window reset timestamp when reported by the
+    /// backend so callers can fail over immediately or wait until reset.
+    #[error("{summary}")]
+    UsageLimitReached {
+        retry_after: Option<Duration>,
+        resets_at: Option<i64>,
+        plan_type: Option<String>,
+        limit_window_minutes: Option<u64>,
+        summary: String,
+    },
+    /// A 429 the endpoint will keep returning until the account is funded or
+    /// its plan/spend cap is changed. It shares a status with the rate limit
+    /// but not a remedy.
     #[error("Quota exhausted: {0}")]
     QuotaExhausted(String),
     #[error("Transient error: {1}, retry after {0:?}")]
@@ -53,11 +65,82 @@ pub enum OpenAiCompatError {
     ResponseFailed(String),
 }
 
+impl OpenAiCompatError {
+    /// Builds a [`OpenAiCompatError::UsageLimitReached`] from parsed quota
+    /// metadata fields, computing `retry_after` relative to `now_unix` when
+    /// `resets_at` or `resets_in_seconds` is provided.
+    pub fn from_usage_limit_fields(
+        plan_type: Option<String>,
+        resets_at: Option<i64>,
+        resets_in_seconds: Option<u64>,
+        limit_window_minutes: Option<u64>,
+        message: Option<&str>,
+        header_retry_after: Option<Duration>,
+        now_unix: i64,
+    ) -> Self {
+        let effective_resets_at = resets_at.or_else(|| {
+            resets_in_seconds
+                .filter(|&s| s > 0)
+                .map(|s| now_unix.saturating_add(s as i64))
+        });
+        let retry_after = if let Some(ts) = effective_resets_at {
+            let secs = (ts - now_unix).max(1) as u64;
+            Some(Duration::from_secs(secs))
+        } else if let Some(secs) = resets_in_seconds.filter(|&s| s > 0) {
+            Some(Duration::from_secs(secs))
+        } else {
+            header_retry_after
+        };
+
+        let mut meta = Vec::new();
+        if let Some(plan) = plan_type.as_deref().filter(|s| !s.is_empty()) {
+            meta.push(format!("plan={plan}"));
+        }
+        if let Some(mins) = limit_window_minutes.filter(|&m| m > 0) {
+            meta.push(format!("window={mins}m"));
+        }
+        if let Some(ts) = effective_resets_at {
+            if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0) {
+                let wait_secs = (ts - now_unix).max(0);
+                meta.push(format!(
+                    "resets_at={} (in {}s)",
+                    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    wait_secs
+                ));
+            } else {
+                meta.push(format!("resets_at={ts}"));
+            }
+        } else if let Some(dur) = retry_after {
+            meta.push(format!("retry_after={}s", dur.as_secs()));
+        }
+
+        let mut summary = "OpenAI usage limit reached".to_string();
+        if !meta.is_empty() {
+            summary.push_str(&format!(" ({})", meta.join(", ")));
+        }
+        if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
+            summary.push_str(": ");
+            summary.push_str(msg);
+        }
+
+        OpenAiCompatError::UsageLimitReached {
+            retry_after,
+            resets_at: effective_resets_at,
+            plan_type,
+            limit_window_minutes,
+            summary,
+        }
+    }
+}
+
 impl ClassifyAiError for OpenAiCompatError {
     fn ai_error_class(&self) -> AiErrorClass {
         match self {
             OpenAiCompatError::RateLimitExceeded(retry_after) => AiErrorClass::RateLimit {
                 retry_after: *retry_after,
+            },
+            OpenAiCompatError::UsageLimitReached { retry_after, .. } => AiErrorClass::RateLimit {
+                retry_after: retry_after.unwrap_or(Duration::from_secs(60)),
             },
             OpenAiCompatError::QuotaExhausted(_) => AiErrorClass::Fatal,
             OpenAiCompatError::TransientError(retry_after, _) => AiErrorClass::Transient {
@@ -68,6 +151,13 @@ impl ClassifyAiError for OpenAiCompatError {
                 classify_status_code(*status).unwrap_or(AiErrorClass::Fatal)
             }
             OpenAiCompatError::ResponseFailed(_) => AiErrorClass::Fatal,
+        }
+    }
+
+    fn ai_error_detail(&self) -> Option<&str> {
+        match self {
+            OpenAiCompatError::UsageLimitReached { summary, .. } => Some(summary.as_str()),
+            _ => None,
         }
     }
 }
@@ -325,17 +415,79 @@ fn strip_max_output_tokens(body: &mut Value) -> bool {
         .is_some()
 }
 
-/// Whether a 429 body reports an exhausted account rather than a rate
-/// limit.  Both arrive as 429; only the body separates them.  Match on
-/// `error.type`, which has named this condition across several wordings
-/// of the message and of `error.code`.  A body that will not parse falls
-/// back to a substring search: mistaking a rate limit for exhaustion
-/// ends one review, while the reverse retries forever.
+/// Whether a 429 body reports an exhausted or non-included account rather than
+/// a recoverable rate or window limit. Both arrive as 429; only the body
+/// separates them. Match on `error.type` / `error.code` (including Codex's
+/// `usage_not_included` and `spend_limit_reached`). A body that will not parse
+/// falls back to a substring search: mistaking a rate limit for exhaustion ends
+/// one review, while the reverse retries forever.
 fn is_insufficient_quota(error_text: &str) -> bool {
     match serde_json::from_str::<Value>(error_text) {
-        Ok(body) => body["error"]["type"] == "insufficient_quota",
+        Ok(body) => {
+            let err = &body["error"];
+            let kind = err["type"].as_str().unwrap_or("");
+            let code = err["code"].as_str().unwrap_or("");
+            matches!(kind, "insufficient_quota" | "usage_not_included")
+                || matches!(
+                    code,
+                    "insufficient_quota"
+                        | "credit_balance_exhausted"
+                        | "organization_usage_limit_exceeded"
+                        | "spend_limit_reached"
+                )
+        }
         Err(_) => error_text.contains("insufficient_quota"),
     }
+}
+
+fn parse_usage_limit_reached(
+    error_text: &str,
+    retry_after_duration: Option<Duration>,
+    now_unix: i64,
+) -> Option<OpenAiCompatError> {
+    let parsed = serde_json::from_str::<Value>(error_text).ok()?;
+    let err = parsed
+        .get("error")
+        .filter(|v| v.is_object())
+        .or_else(|| parsed.get("detail").filter(|v| v.is_object()))
+        .unwrap_or(&parsed);
+    let kind = err.get("type").and_then(Value::as_str).unwrap_or("");
+    let code = err.get("code").and_then(Value::as_str).unwrap_or("");
+    let is_usage_limit = matches!(
+        kind,
+        "usage_limit_reached"
+            | "workspace_owner_usage_limit_reached"
+            | "workspace_member_usage_limit_reached"
+    ) || matches!(
+        code,
+        "usage_limit_reached"
+            | "workspace_owner_usage_limit_reached"
+            | "workspace_member_usage_limit_reached"
+    );
+    if !is_usage_limit || code == "spend_limit_reached" {
+        return None;
+    }
+
+    let plan_type = err
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let resets_at = err.get("resets_at").and_then(Value::as_i64);
+    let resets_in_seconds = err.get("resets_in_seconds").and_then(Value::as_u64);
+    let limit_window_minutes = err.get("limit_window_minutes").and_then(Value::as_u64);
+    let message = err.get("message").and_then(Value::as_str);
+
+    Some(OpenAiCompatError::from_usage_limit_fields(
+        plan_type,
+        resets_at,
+        resets_in_seconds,
+        limit_window_minutes,
+        message,
+        retry_after_duration,
+        now_unix,
+    ))
 }
 
 /// POSTs `body` to `url` and decodes the reply, mapping every failure to the
@@ -604,6 +756,13 @@ pub fn status_error(
             OpenAiCompatError::QuotaExhausted(error_text)
         }
         429 => {
+            let now_unix = chrono::Utc::now().timestamp();
+            if let Some(usage_limit) =
+                parse_usage_limit_reached(&error_text, retry_after_duration, now_unix)
+            {
+                tracing::warn!("{usage_limit}");
+                return usage_limit;
+            }
             let default_retry = retry_after_duration.unwrap_or(Duration::from_secs(60));
             let retry_duration = retry_in_regex()
                 .captures(&error_text)
@@ -616,7 +775,7 @@ pub fn status_error(
             );
             OpenAiCompatError::RateLimitExceeded(retry_duration)
         }
-        401 | 403 => OpenAiCompatError::AuthenticationError(error_text),
+        401 => OpenAiCompatError::AuthenticationError(error_text),
         500..=599 => {
             tracing::warn!("OpenAI Server Error {}: {}", status, error_text);
             OpenAiCompatError::TransientError(
@@ -1026,5 +1185,123 @@ pub(crate) mod tests {
             .to_string(),
         );
         assert!(!rejects_max_output_tokens_parameter(&range_error));
+    }
+
+    #[test]
+    fn test_usage_limit_reached_and_403_status_classification() {
+        let now = chrono::Utc::now().timestamp();
+        let target_reset = now + 1800;
+        let body_with_reset = serde_json::json!({
+            "error": {
+                "type": "usage_limit_reached",
+                "message": "5-hour usage window reached for your subscription.",
+                "plan_type": "plus",
+                "resets_at": target_reset,
+                "limit_window_minutes": 300,
+            }
+        })
+        .to_string();
+
+        let err = status_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            None,
+            body_with_reset,
+        );
+        match &err {
+            OpenAiCompatError::UsageLimitReached {
+                retry_after,
+                resets_at,
+                plan_type,
+                limit_window_minutes,
+                summary,
+            } => {
+                assert_eq!(*resets_at, Some(target_reset));
+                assert_eq!(plan_type.as_deref(), Some("plus"));
+                assert_eq!(*limit_window_minutes, Some(300));
+                let wait = retry_after.expect("resets_at yields retry_after").as_secs();
+                assert!((1795..=1805).contains(&wait), "unexpected wait={wait}");
+                assert!(summary.contains("OpenAI usage limit reached"), "{summary}");
+                assert!(summary.contains("plan=plus"), "{summary}");
+                assert!(summary.contains("window=300m"), "{summary}");
+                assert!(summary.contains("resets_at="), "{summary}");
+                assert_eq!(err.ai_error_detail(), Some(summary.as_str()));
+            }
+            other => panic!("expected UsageLimitReached, got {other:?}"),
+        }
+        assert!(matches!(
+            err.ai_error_class(),
+            AiErrorClass::RateLimit { .. }
+        ));
+
+        // Without resets_at or Retry-After, retry_after stays None so callers
+        // can fall back to standard exponential backoff while preserving detail.
+        let body_without_reset = serde_json::json!({
+            "error": {
+                "type": "usage_limit_reached",
+                "message": "Weekly usage limit reached.",
+                "plan_type": "pro",
+            }
+        })
+        .to_string();
+        let err_no_reset = status_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            None,
+            body_without_reset,
+        );
+        match &err_no_reset {
+            OpenAiCompatError::UsageLimitReached {
+                retry_after,
+                resets_at,
+                plan_type,
+                summary,
+                ..
+            } => {
+                assert!(retry_after.is_none());
+                assert!(resets_at.is_none());
+                assert_eq!(plan_type.as_deref(), Some("pro"));
+                assert!(summary.contains("plan=pro"));
+            }
+            other => panic!("expected UsageLimitReached, got {other:?}"),
+        }
+        assert_eq!(
+            err_no_reset.ai_error_class(),
+            AiErrorClass::RateLimit {
+                retry_after: Duration::from_secs(60),
+            }
+        );
+
+        // spend_limit_reached and usage_not_included are fatal QuotaExhausted.
+        for fatal_body in [
+            serde_json::json!({"error": {"type": "usage_limit_reached", "code": "spend_limit_reached", "message": "cap"}}),
+            serde_json::json!({"error": {"type": "usage_not_included", "message": "upgrade"}}),
+        ] {
+            let fatal_err = status_error(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                None,
+                fatal_body.to_string(),
+            );
+            assert!(matches!(fatal_err, OpenAiCompatError::QuotaExhausted(_)));
+            assert_eq!(fatal_err.ai_error_class(), AiErrorClass::Fatal);
+        }
+
+        // J-2 / m-1: 401 maps to AuthenticationError (triggers OAuth 401 refresh),
+        // while 403 maps to ApiError(403) (Fatal, never triggers token rotation).
+        let err_401 = status_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            None,
+            "expired".to_string(),
+        );
+        assert!(matches!(err_401, OpenAiCompatError::AuthenticationError(_)));
+
+        let err_403 = status_error(
+            reqwest::StatusCode::FORBIDDEN,
+            None,
+            "workspace denied".to_string(),
+        );
+        assert!(matches!(
+            err_403,
+            OpenAiCompatError::ApiError(reqwest::StatusCode::FORBIDDEN, _)
+        ));
+        assert_eq!(err_403.ai_error_class(), AiErrorClass::Fatal);
     }
 }

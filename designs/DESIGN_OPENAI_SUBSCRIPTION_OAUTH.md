@@ -17,7 +17,8 @@ Cross-checking three reference implementations — OpenAI's official `codex-rs`
    - Issuer: `https://auth.openai.com`
    - Public client ID: `app_EMoamEEZ73f0CkXaXp7hrann`
    - Token endpoint: `https://auth.openai.com/oauth/token`
-     (`application/x-www-form-urlencoded`)
+     (`application/x-www-form-urlencoded` for authorization-code exchange;
+     `application/json` for `refresh_token` rotation, matching `codex-rs`)
    - **Device Code Flow** (headless / SSH friendly):
      - `POST https://auth.openai.com/api/accounts/deviceauth/usercode` with
        JSON `{"client_id": "..."}` returns `{device_auth_id, user_code, interval}`.
@@ -34,8 +35,8 @@ Cross-checking three reference implementations — OpenAI's official `codex-rs`
        `response_type=code`, `client_id`, `scope="openid profile email offline_access"`,
        `code_challenge`, `code_challenge_method=S256`, `state`,
        `id_token_add_organizations=true`, `codex_cli_simplified_flow=true`, and
-       `redirect_uri="http://localhost:1455/auth/callback"` (registered
-       fallback port `1457`, plus manual callback URL paste when remote).
+       `redirect_uri="http://127.0.0.1:1455/auth/callback"` (registered
+       fallback port `1457`).
 2. **Single-Use Rotating Refresh Tokens:**
    - Every `grant_type=refresh_token` call to `/oauth/token` consumes the
      submitted `refresh_token` and returns a new `(access_token, refresh_token)`
@@ -167,28 +168,41 @@ configuration and CLI wiring in **`chassis`** (`egmnt` route/settings mapping
           `sashiko`) already refreshed or re-logged in. Update memory cache,
           release locks, and return the adopted token **without calling
           `POST /oauth/token`**.
-     5. Otherwise perform `POST https://auth.openai.com/oauth/token`
-        (`grant_type=refresh_token`, `client_id`, `refresh_token`, bounded
+     5. Otherwise perform `POST https://auth.openai.com/oauth/token` inside a
+        detached `tokio::spawn` task (so interactive caller cancellation never
+        aborts an in-flight single-use rotation before persistence) with JSON
+        `{client_id, grant_type: "refresh_token", refresh_token}` (bounded
         `64 KiB` response read, `20s` timeout) while still holding the lock:
         - On `200 OK`: extract `access_token`, new `refresh_token` (falling
           back to the previous one only if omitted), `expires_at` (from
-          `expires_in` or JWT `exp`), and JWT `chatgpt_account_id`, write
-          atomically (`0600`) via `spawn_blocking`, update memory cache, and
-          release locks.
-        - On `429` or `5xx` / transport error: surface as `RateLimitExceeded`
-          or `TransientError` without marking the refresh token dead or
-          corrupting the stored file.
-        - On permanent OAuth rejection (`400`/`401`/`403` with `invalid_grant`,
-          `refresh_token_reused`, `refresh_token_expired`,
-          `refresh_token_invalidated`): record the SHA-256 fingerprint of the
+          `expires_in` or JWT `exp`), and JWT `chatgpt_account_id`, commit the
+          rotated grant to memory immediately (`dirty = true`) before writing
+          atomically (`0600`) via `spawn_blocking`, clear `dirty` on write
+          success (or retain in memory and retry flushing on later requests if
+          the filesystem failed transiently), and release locks.
+        - On `429`, `5xx`, transport error, or uncoded `403` (e.g. Cloudflare /
+          proxy block): surface as `RateLimitExceeded` or `TransientError`
+          without marking the refresh token dead or corrupting the stored file;
+          if a proactive skew refresh fails transiently while the current
+          `access_token` is still unexpired, continue with the unexpired token.
+        - On permanent OAuth rejection (`401`, or `400`/`403` carrying
+          `invalid_grant`, `refresh_token_reused`, `refresh_token_expired`,
+          `refresh_token_invalidated`, `invalid_token`,
+          `invalid_refresh_token`): record the SHA-256 fingerprint of the
           dead `refresh_token` in memory so concurrent callers do not hammer
           `auth.openai.com` with a dead grant (automatically cleared when disk
           holds a different `refresh_token` after re-login), and return an
           actionable `OpenAiCompatError::AuthenticationError`.
-   - **Reactive `401` Recovery:** If `/responses` returns `401 Unauthorized`
-     on an OAuth-backed request, `OpenAiResponsesClient` invokes
-     `refresh_after_unauthorized(&used_access_token)` once and retries the
-     request at most once with the fresh headers.
+   - **Reactive `401`-Only Recovery & Subscription Window Quota Classification:**
+     - If `/responses` returns `401 Unauthorized` (never `403 Forbidden`, which
+       signals workspace/WAF/policy denial rather than token expiry) on an
+       OAuth-backed request, `OpenAiResponsesClient` invokes
+       `refresh_after_unauthorized(&used_access_token)` once and retries the
+       request at most once with the fresh headers.
+     - HTTP `429` (or SSE error) carrying `error.type = "usage_limit_reached"`
+       parses `plan_type`, `resets_at`, and `limit_window_minutes` into
+       `OpenAiCompatError::UsageLimitReached` so embedders can switch to a
+       fallback profile immediately or display and sleep until `resets_at`.
 
 ### 3. `max_output_tokens` Handling (Three-Layer Defense)
 
@@ -224,9 +238,15 @@ configuration and CLI wiring in **`chassis`** (`egmnt` route/settings mapping
 
 `chassis` (`egmnt::EngineMount`) drives all providers via
 `AiProvider::generate_content_stream` and builds live assistant turns from the
-emitted `AiDelta` sequence. Because the ChatGPT Codex backend requires
-`stream: true`, `OpenAiResponsesClient` overrides `generate_content_stream` and
-extends `ResponsesStream` (`take_deltas`) to emit:
+emitted `AiDelta` sequence. (`generate_content` preserves its non-streaming
+default for API-key `/v1/responses`, while `generate_content_stream` requests
+`stream: true` matching `OpenAiCompatClient` and `ClaudeClient`.) Because the
+ChatGPT Codex backend requires `stream: true` and frequently emits terminal
+`response.completed` / `response.incomplete` events with `"output": []`,
+`"output": null`, or no `"output"` field at all, `ResponsesStream` records each
+`response.output_item.done` item by `output_index` (with delta-state fallback
+synthesis) to reconstruct `response.output` before terminal reconciliation, and
+emits:
 - `AiDelta::Thought` on `response.reasoning_summary_text.delta` /
   `response.reasoning_text.delta`,
 - `AiDelta::Text` on `response.output_text.delta`,
