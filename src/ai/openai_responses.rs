@@ -595,16 +595,19 @@ struct StreamToolSlot {
     call_id: Option<String>,
     name: Option<String>,
     accumulated_args: String,
+    /// The endpoint sent the finished arguments, which are empty for a tool
+    /// that takes none.
+    args_done: bool,
     started: bool,
     has_args: bool,
     stopped: bool,
 }
 
 /// Rebuilds a streamed reply and emits incremental [`AiDelta`] fragments as
-/// SSE events arrive, reconstructing `response.output` from
-/// `response.output_item.done` (or accumulated delta state) whenever a
-/// terminal `response.completed` / `response.incomplete` event omits `output`
-/// or sends `"output": []` / `"output": null`.
+/// SSE events arrive, completing `response.output` from
+/// `response.output_item.done` and accumulated delta state whenever a terminal
+/// `response.completed` / `response.incomplete` event leaves out `output` or
+/// some of its items.
 #[derive(Debug, Default)]
 struct ResponsesStream {
     document: Option<Value>,
@@ -624,6 +627,37 @@ const TERMINAL_EVENTS: [&str; 3] = [
     "response.incomplete",
     "response.failed",
 ];
+
+fn item_type(item: &Value) -> Option<&str> {
+    item.get("type").and_then(Value::as_str)
+}
+
+/// Whether an output item is a call the reply was cut off in, so that its
+/// arguments are not what the model meant to send.
+fn is_cut_off_call(item: &Value) -> bool {
+    item_type(item) == Some("function_call") && item["status"] == "incomplete"
+}
+
+/// Whether `items` already accounts for `item`.  Only a call has a key every
+/// endpoint repeats from event to event, its `call_id`.  Any other item counts
+/// as present once there is one of its type, since listing it twice would
+/// repeat its text.
+fn accounts_for(items: &[Value], item: &Value) -> bool {
+    items.iter().any(|known| {
+        item_type(known) == item_type(item)
+            && (item_type(item) != Some("function_call") || known["call_id"] == item["call_id"])
+    })
+}
+
+/// The text of a message item, or nothing for an item of another type.
+fn message_text(item: &Value) -> String {
+    match &item["content"] {
+        _ if item_type(item) != Some("message") => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+        _ => String::new(),
+    }
+}
 
 impl ResponsesStream {
     fn boxed() -> Box<dyn StreamAssembler> {
@@ -763,9 +797,12 @@ impl ResponsesStream {
         self.done_items.insert(key, item);
     }
 
-    fn synthesize_fallback_items(&self) -> Vec<Value> {
-        let mut items = Vec::new();
-        if self.emitted_any_thought && !self.emitted_thought.is_empty() {
+    /// Adds what was streamed but no item holds.  `completed` is false for a
+    /// reply that was cut off: a call without its own finished item may then
+    /// lack arguments, and running it would act on something the model never
+    /// asked for.
+    fn add_streamed_answer(&self, items: &mut Vec<Value>, completed: bool) {
+        if items.is_empty() && !self.emitted_thought.is_empty() {
             items.push(serde_json::json!({
                 "type": "reasoning",
                 "summary": [{
@@ -774,55 +811,82 @@ impl ResponsesStream {
                 }],
             }));
         }
-        if self.emitted_any_text && !self.emitted_text.is_empty() {
+        let held: String = items.iter().map(message_text).collect();
+        if let Some(rest) = self.emitted_text.strip_prefix(&held)
+            && !rest.is_empty()
+        {
             items.push(serde_json::json!({
                 "type": "message",
                 "role": "assistant",
                 "content": [{
                     "type": "output_text",
-                    "text": self.emitted_text,
+                    "text": rest,
                 }],
             }));
         }
-        for slot in &self.tool_slots {
-            if let (Some(call_id), Some(name)) = (slot.call_id.as_deref(), slot.name.as_deref())
-                && !call_id.is_empty()
-                && !name.is_empty()
-            {
-                let args = if slot.accumulated_args.is_empty() {
-                    "{}"
-                } else {
-                    slot.accumulated_args.as_str()
-                };
-                items.push(serde_json::json!({
-                    "type": "function_call",
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": args,
-                }));
-            }
-        }
-        items
-    }
-
-    fn populate_terminal_output_if_missing(&self, response: &mut Value) {
-        let has_terminal_items = response
-            .get("output")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty());
-        if has_terminal_items {
+        if !completed {
             return;
         }
-        let rebuilt: Vec<Value> = if !self.done_items.is_empty() {
-            self.done_items.values().cloned().collect()
-        } else {
-            self.synthesize_fallback_items()
-        };
-        if let Some(obj) = response.as_object_mut()
-            && (!rebuilt.is_empty() || obj.get("output").is_some_and(Value::is_null))
-        {
-            obj.insert("output".to_string(), Value::Array(rebuilt));
+        for slot in &self.tool_slots {
+            let (Some(call_id), Some(name)) = (slot.call_id.as_deref(), slot.name.as_deref())
+            else {
+                continue;
+            };
+            let arguments = match slot.accumulated_args.as_str() {
+                "" if !slot.args_done => continue,
+                "" => "{}",
+                args => args,
+            };
+            let call = serde_json::json!({
+                "type": "function_call",
+                "call_id": call_id,
+                "name": name,
+                "arguments": arguments,
+            });
+            if !accounts_for(items, &call) {
+                items.push(call);
+            }
         }
+    }
+
+    /// Completes the `output` of a terminal event, which may be missing or
+    /// hold only some of the items the stream delivered.  Both lists keep the
+    /// order of the reply, so the longer one is the base and the other adds
+    /// what it lacks.  Text and calls known only from deltas are used when the
+    /// terminal event itself names no answer.
+    fn complete_terminal_output(&self, response: &mut Value, completed: bool) {
+        let Some(fields) = response.as_object_mut() else {
+            return;
+        };
+        let mut listed = match fields.get_mut("output").map(Value::take) {
+            Some(Value::Array(items)) => items,
+            None | Some(Value::Null) => Vec::new(),
+            Some(malformed) => {
+                // Left for the decoder to report.
+                fields.insert("output".to_string(), malformed);
+                return;
+            }
+        };
+        listed.retain(|item| !is_cut_off_call(item));
+        let names_answer = listed
+            .iter()
+            .any(|item| matches!(item_type(item), Some("message" | "function_call")));
+
+        let done: Vec<Value> = self.done_items.values().cloned().collect();
+        let (mut items, others) = if listed.len() >= done.len() {
+            (listed, done)
+        } else {
+            (done, listed)
+        };
+        for item in others {
+            if !accounts_for(&items, &item) {
+                items.push(item);
+            }
+        }
+        if !names_answer {
+            self.add_streamed_answer(&mut items, completed);
+        }
+        fields.insert("output".to_string(), Value::Array(items));
     }
 
     fn reconcile_terminal_deltas(&mut self, response: &Value) {
@@ -904,6 +968,7 @@ impl ResponsesStream {
                     call_id: Some(call.id.clone()),
                     name: Some(call.function_name.clone()),
                     accumulated_args: call.arguments.to_string(),
+                    args_done: true,
                     started: true,
                     has_args: true,
                     stopped: true,
@@ -917,14 +982,6 @@ impl ResponsesStream {
                     index: pos,
                     arguments: call.arguments.to_string(),
                 });
-                self.pending_deltas
-                    .push(AiDelta::ToolCallStop { index: pos });
-            }
-        }
-
-        for pos in 0..self.tool_slots.len() {
-            if self.tool_slots[pos].started && !self.tool_slots[pos].stopped {
-                self.tool_slots[pos].stopped = true;
                 self.pending_deltas
                     .push(AiDelta::ToolCallStop { index: pos });
             }
@@ -959,7 +1016,7 @@ impl StreamAssembler for ResponsesStream {
                     stream_protocol_error(format_args!("{kind} event carries no response object"))
                 })?;
             if kind != "response.failed" {
-                self.populate_terminal_output_if_missing(&mut response);
+                self.complete_terminal_output(&mut response, kind == "response.completed");
             }
             self.reconcile_terminal_deltas(&response);
             self.document = Some(response);
@@ -1035,14 +1092,11 @@ impl StreamAssembler for ResponsesStream {
             "response.output_item.added" | "response.output_item.done" => {
                 let output_index = data.get("output_index").and_then(Value::as_u64);
                 if let Some(item) = data.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        self.on_function_call_item(
-                            output_index,
-                            item,
-                            kind == "response.output_item.done",
-                        );
+                    let done = kind == "response.output_item.done" && !is_cut_off_call(item);
+                    if item_type(item) == Some("function_call") {
+                        self.on_function_call_item(output_index, item, done);
                     }
-                    if kind == "response.output_item.done" && item.is_object() {
+                    if done && item.is_object() {
                         self.record_done_item(output_index, item.clone());
                     }
                 }
@@ -1070,6 +1124,9 @@ impl StreamAssembler for ResponsesStream {
                 let output_index = data.get("output_index").and_then(Value::as_u64);
                 let item_id = data.get("item_id").and_then(Value::as_str);
                 let pos = self.ensure_tool_slot(output_index, item_id);
+                // The call itself ends with its item, which also says whether
+                // the reply was cut off in it.
+                self.tool_slots[pos].args_done = true;
                 if let Some(args) = data
                     .get("arguments")
                     .and_then(Value::as_str)
@@ -1085,11 +1142,6 @@ impl StreamAssembler for ResponsesStream {
                             arguments: args.to_owned(),
                         });
                     }
-                }
-                if self.tool_slots[pos].started && !self.tool_slots[pos].stopped {
-                    self.tool_slots[pos].stopped = true;
-                    self.pending_deltas
-                        .push(AiDelta::ToolCallStop { index: pos });
                 }
             }
             _ => {}
@@ -3281,6 +3333,188 @@ mod tests {
             .await
             .expect("delta-only synthesis succeeds when output_item.done is omitted");
         assert_eq!(resp.content.as_deref(), Some("synthesized text"));
+    }
+
+    /// A streamed reply with what a caller watching it was shown.
+    async fn generate_shown(events: &[Value]) -> (Result<AiResponse>, Vec<AiDelta>) {
+        use crate::ai::openai_common::tests::serve_typed_replies;
+        let (url, _) =
+            serve_typed_replies(vec![(200, "text/event-stream", event_stream(events))]).await;
+        let client = test_client(&url, "gpt-5.4", None).with_stream(true);
+        let shown = std::sync::Mutex::new(Vec::new());
+        let reply = client
+            .generate_content_stream(sample_request(), &|d| shown.lock().unwrap().push(d))
+            .await
+            .map(|(reply, _)| reply);
+        (reply, shown.into_inner().unwrap())
+    }
+
+    /// r-4: Text that was shown is part of the reply, whichever of the events
+    /// that should repeat it leave it out.
+    #[tokio::test]
+    async fn text_shown_is_in_the_reply_when_later_events_leave_it_out() {
+        let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [],
+                               "encrypted_content": "enc_blob"});
+        let message = |text: &str| {
+            json!({"type": "message", "role": "assistant",
+                   "content": [{"type": "output_text", "text": text}]})
+        };
+        let text = |text: &str| json!({"type": "response.output_text.delta", "delta": text});
+        let done = |index: u64, item: &Value| json!({"type": "response.output_item.done", "output_index": index, "item": item});
+
+        for (case, events, output) in [
+            (
+                "the terminal output has the reasoning only",
+                vec![
+                    done(0, &reasoning),
+                    text("Hello "),
+                    text("world"),
+                    done(1, &message("Hello world")),
+                ],
+                json!([reasoning]),
+            ),
+            (
+                "only the reasoning item was finished",
+                vec![done(0, &reasoning), text("Hello "), text("world")],
+                json!([]),
+            ),
+            (
+                "neither has more than the reasoning",
+                vec![done(0, &reasoning), text("Hello "), text("world")],
+                json!([reasoning]),
+            ),
+            (
+                "the second message was not finished",
+                vec![
+                    done(0, &reasoning),
+                    text("Hello "),
+                    done(1, &message("Hello ")),
+                    text("world"),
+                ],
+                json!(null),
+            ),
+        ] {
+            for status in ["completed", "incomplete"] {
+                let mut events = events.clone();
+                events.push(json!({"type": format!("response.{status}"),
+                                   "response": {"status": status, "output": output}}));
+                let (reply, shown) = generate_shown(&events).await;
+                let reply = reply.unwrap_or_else(|e| panic!("{case}, {status}: {e:#}"));
+                assert_eq!(
+                    reply.content.as_deref(),
+                    Some("Hello world"),
+                    "{case}, {status}"
+                );
+                assert!(
+                    reply
+                        .thought_signature
+                        .is_some_and(|s| s.contains("enc_blob")),
+                    "{case}, {status}"
+                );
+                assert_eq!(reply.truncated, status == "incomplete", "{case}");
+                let shown: String = shown
+                    .iter()
+                    .filter_map(|d| match d {
+                        AiDelta::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(shown, "Hello world", "{case}, {status}");
+            }
+        }
+    }
+
+    /// r-4: A call the reply was cut off in is neither returned nor shown as
+    /// complete, while one that was finished before it is.
+    #[tokio::test]
+    async fn a_call_the_reply_was_cut_off_in_is_not_returned() {
+        let call = |n: u64, arguments: &str, status: &str| {
+            json!({"type": "function_call", "id": format!("fc_{n}"), "call_id": format!("call_{n}"),
+                   "name": "bash", "arguments": arguments, "status": status})
+        };
+        let item = |event: &str, n: u64, item: Value| json!({"type": format!("response.output_item.{event}"), "output_index": n, "item": item});
+        let args = |event: &str, field: &str| json!({"type": format!("response.function_call_arguments.{event}"), "output_index": 1, "item_id": "fc_1", field: "{\"command\":\"rm"});
+        let finished = call(0, "{\"command\":\"ls\"}", "completed");
+        let cut_off = call(1, "{\"command\":\"rm", "incomplete");
+
+        for (case, events, output) in [
+            ("no arguments arrived", vec![], json!([])),
+            (
+                "some arguments arrived",
+                vec![args("delta", "delta")],
+                json!(null),
+            ),
+            (
+                "the cut-off item was reported",
+                vec![
+                    args("delta", "delta"),
+                    args("done", "arguments"),
+                    item("done", 1, cut_off.clone()),
+                ],
+                json!([finished, cut_off]),
+            ),
+        ] {
+            let mut all = vec![
+                item("added", 0, call(0, "", "in_progress")),
+                item("done", 0, finished.clone()),
+                item("added", 1, call(1, "", "in_progress")),
+            ];
+            all.extend(events);
+            all.push(json!({"type": "response.incomplete", "response": {
+                "status": "incomplete", "output": output,
+                "incomplete_details": {"reason": "max_output_tokens"}}}));
+            let (reply, shown) = generate_shown(&all).await;
+            let reply = reply.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert!(reply.truncated, "{case}");
+            let calls = reply.tool_calls.unwrap_or_default();
+            assert_eq!(calls.len(), 1, "{case}: {calls:?}");
+            assert_eq!(calls[0].id, "call_0", "{case}");
+            assert_eq!(calls[0].arguments, json!({"command": "ls"}), "{case}");
+            let stops: Vec<_> = shown
+                .iter()
+                .filter(|d| matches!(d, AiDelta::ToolCallStop { .. }))
+                .collect();
+            assert_eq!(stops, [&AiDelta::ToolCallStop { index: 0 }], "{case}");
+        }
+    }
+
+    /// A completed reply finished every call in it, so one whose item event
+    /// never came is still returned once its arguments did.
+    #[tokio::test]
+    async fn a_completed_reply_keeps_calls_known_from_their_arguments() {
+        let added = |n: u64| {
+            json!({"type": "response.output_item.added", "output_index": n, "item": {
+                "type": "function_call", "id": format!("fc_{n}"),
+                "call_id": format!("call_{n}"), "name": "tool", "arguments": ""}})
+        };
+        let (reply, shown) = generate_shown(&[
+            added(0),
+            json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+                   "item_id": "fc_0", "delta": "{\"a\":1}"}),
+            added(1),
+            json!({"type": "response.function_call_arguments.done", "output_index": 1,
+                   "item_id": "fc_1", "arguments": ""}),
+            added(2),
+            json!({"type": "response.completed", "response": {"status": "completed"}}),
+        ])
+        .await;
+        let calls = reply.unwrap().tool_calls.unwrap();
+        let returned: Vec<_> = calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.arguments.clone()))
+            .collect();
+        assert_eq!(
+            returned,
+            [("call_0", json!({"a": 1})), ("call_1", json!({}))],
+            "call_2 got no arguments at all"
+        );
+        for index in 0..3 {
+            assert_eq!(
+                shown.contains(&AiDelta::ToolCallStop { index }),
+                index < 2,
+                "call {index}"
+            );
+        }
     }
 
     /// J-2 / m-1, M-2, i-1: OAuth client must NOT refresh on HTTP 403, sends

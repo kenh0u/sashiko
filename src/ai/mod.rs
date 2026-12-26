@@ -801,7 +801,8 @@ pub enum AiDelta {
     },
     /// A fragment of a tool call's arguments, as JSON text.
     ToolCallDelta { index: usize, arguments: String },
-    /// The tool call at `index` will receive no more argument fragments.
+    /// The tool call at `index` is complete.  A call that gets no stop is one
+    /// the reply was cut off in, and its arguments must not be acted on.
     ToolCallStop { index: usize },
 }
 

@@ -257,16 +257,21 @@ default for API-key `/v1/responses`, while `generate_content_stream` requests
 `stream: true` matching `OpenAiCompatClient` and `ClaudeClient`.) Because the
 ChatGPT Codex backend requires `stream: true` and frequently emits terminal
 `response.completed` / `response.incomplete` events with `"output": []`,
-`"output": null`, or no `"output"` field at all, `ResponsesStream` records each
-`response.output_item.done` item by `output_index` (with delta-state fallback
-synthesis) to reconstruct `response.output` before terminal reconciliation, and
-emits:
+`"output": null`, no `"output"` field at all, or only some of the items,
+`ResponsesStream` records each `response.output_item.done` item by
+`output_index` and completes `response.output` from them before terminal
+reconciliation. Text that was streamed but that neither list holds is added from
+the delta state. A call is added from it only when the reply completed: in a
+reply that was cut off, a call without a finished item, or with one marked
+`"status": "incomplete"`, is dropped rather than returned with arguments the
+model never finished. It emits:
 - `AiDelta::Thought` on `response.reasoning_summary_text.delta` /
   `response.reasoning_text.delta`,
 - `AiDelta::Text` on `response.output_text.delta`,
 - `AiDelta::ToolCallStart` / `ToolCallDelta` / `ToolCallStop` across
   `response.output_item.added`, `response.function_call_arguments.delta`, and
-  `response.output_item.done`,
+  `response.output_item.done`, with no `ToolCallStop` for a call the reply was
+  cut off in, so an embedder that builds turns from deltas can tell it apart,
 - Lossless terminal reconciliation on `response.completed` /
   `response.incomplete` (emitting `AiDelta::ThoughtSignature` and any item
   whose intermediate delta events were omitted by a compact server stream,
