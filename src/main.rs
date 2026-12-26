@@ -468,8 +468,8 @@ enum AuthCommand {
         #[arg(long)]
         no_open: bool,
 
-        /// Override OAuth credential file path (default: $OPENAI_OAUTH_FILE, then
-        /// [ai.openai_compat] oauth_file, else $XDG_STATE_HOME/sashiko/openai-oauth.json)
+        /// Override OAuth credential file path (default: [ai.openai_compat] oauth_file,
+        /// then $OPENAI_OAUTH_FILE, else $XDG_STATE_HOME/sashiko/openai-oauth.json)
         #[arg(long)]
         auth_file: Option<PathBuf>,
 
@@ -1238,7 +1238,11 @@ async fn handle_auth_command(
         AuthCommand::Logout { auth_file } => {
             let path = resolve_path(auth_file.as_deref())?;
             if logout(&path).await? {
-                println!("Removed OpenAI OAuth credentials at {}", path.display());
+                println!(
+                    "Removed local OpenAI OAuth credentials at {} \
+                     (server-side grant is not revoked remotely).",
+                    path.display()
+                );
             } else {
                 println!("No OpenAI OAuth credentials found at {}", path.display());
             }

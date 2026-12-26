@@ -16,10 +16,12 @@
 //! status inspection, and logout helpers for OpenAI subscription access.
 
 use super::{
-    CODEX_OAUTH_CLIENT_ID, DEFAULT_OAUTH_ISSUER, LOCK_ACQUIRE_TIMEOUT, MAX_OAUTH_RESPONSE_BYTES,
-    StoredOAuthCredentials, acquire_lock_file_blocking, build_oauth_http_client, encode_b64url,
-    form_urlencode, lock_path_for, mask_identifier, now_unix, random_bytes, read_bounded_body,
-    read_credentials_blocking, summarize_oauth_error, write_credentials_atomic_blocking,
+    CODEX_OAUTH_CLIENT_ID, DEFAULT_OAUTH_ISSUER, DEFAULT_OAUTH_TOKEN_URL, LOCK_ACQUIRE_TIMEOUT,
+    MAX_OAUTH_RESPONSE_BYTES, StoredOAuthCredentials, acquire_lock_file_blocking,
+    build_oauth_http_client, encode_b64url, form_urlencode, lock_path_for, mask_identifier,
+    now_unix, random_bytes, read_bounded_body, read_credentials_blocking,
+    resolve_canonical_auth_path, summarize_oauth_error, validate_oauth_endpoint_url,
+    write_credentials_atomic_blocking,
 };
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, StatusCode};
@@ -48,7 +50,7 @@ pub enum LoginMethod {
     AutoDeviceFirst,
     /// Strictly device code (`https://auth.openai.com/codex/device`).
     DeviceCode,
-    /// Browser loopback PKCE (`http://localhost:1455/auth/callback`), falling
+    /// Browser loopback PKCE (`http://127.0.0.1:1455/auth/callback`), falling
     /// back to device code if both registered loopback ports are busy.
     BrowserPkce,
 }
@@ -249,8 +251,9 @@ async fn run_device_code_inner(
     opts: &DeviceLoginOptions,
     present: impl FnOnce(&DeviceCodePrompt),
 ) -> std::result::Result<OAuthLoginOutcome, FlowStartError> {
-    let http = build_oauth_http_client(HTTP_REQUEST_TIMEOUT_SECS)?;
     let issuer = opts.issuer.trim_end_matches('/');
+    validate_oauth_endpoint_url(issuer, "OpenAI OAuth issuer")?;
+    let http = build_oauth_http_client(HTTP_REQUEST_TIMEOUT_SECS)?;
     let usercode_resp = request_device_usercode(&http, issuer, &opts.client_id).await?;
     if usercode_resp.user_code.chars().any(char::is_control) {
         return Err(anyhow::anyhow!(
@@ -280,7 +283,7 @@ async fn run_device_code_inner(
 
     let token_url = format!("{issuer}/oauth/token");
     let redirect_uri = format!("{issuer}/deviceauth/callback");
-    let creds = exchange_authorization_code(
+    let mut creds = exchange_authorization_code(
         &http,
         &token_url,
         &opts.client_id,
@@ -289,6 +292,9 @@ async fn run_device_code_inner(
         &code_grant.code_verifier,
     )
     .await?;
+    if token_url != DEFAULT_OAUTH_TOKEN_URL {
+        creds.token_url = Some(token_url);
+    }
 
     persist_under_lock(&opts.auth_file, &creds).await?;
     Ok(OAuthLoginOutcome {
@@ -473,15 +479,18 @@ async fn bind_callback_listener(
     Err(FlowStartError::CallbackPortsBusy)
 }
 
+const CALLBACK_CONN_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn run_browser_pkce_inner(
     opts: &BrowserLoginOptions,
     present: impl FnOnce(&str, &str, bool),
 ) -> std::result::Result<OAuthLoginOutcome, FlowStartError> {
+    let issuer = opts.issuer.trim_end_matches('/');
+    validate_oauth_endpoint_url(issuer, "OpenAI OAuth issuer")?;
     let (listener, port) = bind_callback_listener(&opts.ports).await?;
     let pkce = generate_pkce_s256();
     let state = encode_b64url(&random_bytes(32));
-    let issuer = opts.issuer.trim_end_matches('/');
-    let redirect_uri = format!("http://localhost:{port}{BROWSER_CALLBACK_PATH}");
+    let redirect_uri = format!("http://127.0.0.1:{port}{BROWSER_CALLBACK_PATH}");
     let query = form_urlencode(&[
         ("response_type", "code"),
         ("client_id", &opts.client_id),
@@ -509,7 +518,7 @@ async fn run_browser_pkce_inner(
 
     let http = build_oauth_http_client(HTTP_REQUEST_TIMEOUT_SECS)?;
     let token_url = format!("{issuer}/oauth/token");
-    let creds = exchange_authorization_code(
+    let mut creds = exchange_authorization_code(
         &http,
         &token_url,
         &opts.client_id,
@@ -518,6 +527,9 @@ async fn run_browser_pkce_inner(
         &pkce.verifier,
     )
     .await?;
+    if token_url != DEFAULT_OAUTH_TOKEN_URL {
+        creds.token_url = Some(token_url);
+    }
 
     persist_under_lock(&opts.auth_file, &creds).await?;
     Ok(OAuthLoginOutcome {
@@ -528,71 +540,121 @@ async fn run_browser_pkce_inner(
     })
 }
 
-async fn accept_oauth_callback(listener: &TcpListener, expected_state: &str) -> Result<String> {
-    loop {
-        let (mut stream, _) = listener
-            .accept()
-            .await
-            .context("Failed accepting loopback OAuth callback")?;
-        let mut buf = vec![0u8; 16 * 1024];
-        let n = stream.read(&mut buf).await.unwrap_or(0);
-        if n == 0 {
-            continue;
-        }
-        let req_text = String::from_utf8_lossy(&buf[..n]);
-        let Some(first_line) = req_text.lines().next() else {
-            continue;
-        };
-        let Some(target) = first_line.split_whitespace().nth(1) else {
-            continue;
-        };
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        if path != BROWSER_CALLBACK_PATH {
-            let _ = write_callback_http(&mut stream, 404, "Not Found").await;
-            continue;
-        }
-        match validate_callback_query(query, expected_state) {
-            Ok(code) => {
-                let _ = write_callback_http(
-                    &mut stream,
-                    200,
-                    "Sign-in complete. You may close this browser tab and return to the terminal.",
-                )
-                .await;
-                return Ok(code);
-            }
-            Err(err) => {
-                let _ = write_callback_http(
-                    &mut stream,
-                    400,
-                    "Sign-in failed. Check the terminal output for details.",
-                )
-                .await;
-                return Err(err);
-            }
-        }
-    }
+#[derive(Debug)]
+enum CallbackQueryVerdict {
+    Authorized(String),
+    Denied(anyhow::Error),
+    IgnoreProbe,
 }
 
-pub(crate) fn validate_callback_query(query: &str, expected_state: &str) -> Result<String> {
+fn classify_callback_query(query: &str, expected_state: &str) -> CallbackQueryVerdict {
     let params = parse_query_params(query);
     let got_state = params.get("state").map(String::as_str).unwrap_or("");
     if !constant_time_str_eq(got_state, expected_state) {
-        bail!("OAuth callback state mismatch; rejecting authorization response");
+        return CallbackQueryVerdict::IgnoreProbe;
     }
     if let Some(err_code) = params.get("error").filter(|s| !s.is_empty()) {
         let desc = params
             .get("error_description")
             .map(String::as_str)
             .unwrap_or(err_code.as_str());
-        bail!("OpenAI authorization denied: {desc}");
+        return CallbackQueryVerdict::Denied(anyhow::anyhow!(
+            "OpenAI authorization denied: {desc}"
+        ));
     }
-    let code = params
+    match params
         .get("code")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .context("OAuth callback did not carry an authorization code")?;
-    Ok(code)
+    {
+        Some(code) => CallbackQueryVerdict::Authorized(code),
+        None => CallbackQueryVerdict::IgnoreProbe,
+    }
+}
+
+async fn accept_oauth_callback(listener: &TcpListener, expected_state: &str) -> Result<String> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String>>(1);
+    let expected = expected_state.to_string();
+    loop {
+        tokio::select! {
+            Some(done) = rx.recv() => return done,
+            accepted = listener.accept() => {
+                let (mut stream, _) = accepted.context("Failed accepting loopback OAuth callback")?;
+                let tx_conn = tx.clone();
+                let expected_conn = expected.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let Ok(Ok(n)) = tokio::time::timeout(
+                        CALLBACK_CONN_READ_TIMEOUT,
+                        stream.read(&mut buf),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let Some(first_line) = req_text.lines().next() else {
+                        return;
+                    };
+                    let Some(target) = first_line.split_whitespace().nth(1) else {
+                        return;
+                    };
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                    if path != BROWSER_CALLBACK_PATH {
+                        let _ = write_callback_http(&mut stream, 404, "Not Found").await;
+                        return;
+                    }
+                    match classify_callback_query(query, &expected_conn) {
+                        CallbackQueryVerdict::Authorized(code) => {
+                            let _ = write_callback_http(
+                                &mut stream,
+                                200,
+                                "Sign-in complete. You may close this browser tab and return to the terminal.",
+                            )
+                            .await;
+                            let _ = tx_conn.send(Ok(code)).await;
+                        }
+                        CallbackQueryVerdict::Denied(err) => {
+                            let _ = write_callback_http(
+                                &mut stream,
+                                400,
+                                "Sign-in failed. Check the terminal output for details.",
+                            )
+                            .await;
+                            let _ = tx_conn.send(Err(err)).await;
+                        }
+                        CallbackQueryVerdict::IgnoreProbe => {
+                            let _ = write_callback_http(
+                                &mut stream,
+                                400,
+                                "Invalid or stale OAuth callback request.",
+                            )
+                            .await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn validate_callback_query(query: &str, expected_state: &str) -> Result<String> {
+    let params = parse_query_params(query);
+    let got_state = params.get("state").map(String::as_str).unwrap_or("");
+    if !constant_time_str_eq(got_state, expected_state) {
+        bail!("OAuth callback state mismatch; rejecting authorization response");
+    }
+    match classify_callback_query(query, expected_state) {
+        CallbackQueryVerdict::Authorized(code) => Ok(code),
+        CallbackQueryVerdict::Denied(err) => Err(err),
+        CallbackQueryVerdict::IgnoreProbe => {
+            bail!("OAuth callback did not carry an authorization code")
+        }
+    }
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
@@ -809,22 +871,21 @@ pub fn inspect_status(auth_file: &Path) -> OAuthStatusReport {
     }
 }
 
-/// Removes `auth_file` under `<auth_file>.lock` if present. Returns `true` when
-/// a stored credential file was deleted.
+/// Removes the underlying credential file for `auth_file` under its sibling
+/// advisory lock if present (preserving any symlink at `auth_file`). Returns
+/// `true` when a stored credential file was deleted.
 pub async fn logout(auth_file: &Path) -> Result<bool> {
-    let auth_file = auth_file.to_path_buf();
+    let target = resolve_canonical_auth_path(auth_file);
     tokio::task::spawn_blocking(move || {
-        if !auth_file.exists() {
+        if !target.exists() {
             return Ok(false);
         }
-        let lock_path = lock_path_for(&auth_file);
+        let lock_path = lock_path_for(&target);
         let _lock = acquire_lock_file_blocking(&lock_path, LOCK_ACQUIRE_TIMEOUT)?;
-        match std::fs::remove_file(&auth_file) {
+        match std::fs::remove_file(&target) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => {
-                Err(err).with_context(|| format!("Failed to remove {}", auth_file.display()))
-            }
+            Err(err) => Err(err).with_context(|| format!("Failed to remove {}", target.display())),
         }
     })
     .await

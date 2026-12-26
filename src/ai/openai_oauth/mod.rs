@@ -89,6 +89,8 @@ pub struct StoredOAuthCredentials {
     pub residency: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
 }
 
 impl fmt::Debug for StoredOAuthCredentials {
@@ -104,6 +106,7 @@ impl fmt::Debug for StoredOAuthCredentials {
             )
             .field("residency", &self.residency)
             .field("last_refresh", &self.last_refresh)
+            .field("token_url", &self.token_url)
             .finish()
     }
 }
@@ -209,6 +212,7 @@ impl StoredOAuthCredentials {
             account_id: jwt.account_id,
             residency: jwt.residency,
             last_refresh: Some(chrono::Utc::now().to_rfc3339()),
+            token_url: None,
         })
     }
 
@@ -281,18 +285,109 @@ pub fn resolve_oauth_file(configured: Option<&Path>, default_app: &str) -> Resul
 }
 
 pub fn expand_tilde(path: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    expand_tilde_with(path, home.as_deref())
+}
+
+pub fn expand_tilde_with(path: &Path, home: Option<&Path>) -> PathBuf {
     let raw = path.to_string_lossy();
     if raw == "~"
-        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+        && let Some(home) = home.filter(|h| !h.as_os_str().is_empty())
     {
-        return PathBuf::from(home);
+        return home.to_path_buf();
     }
     if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+        && let Some(home) = home.filter(|h| !h.as_os_str().is_empty())
     {
-        return Path::new(&home).join(rest);
+        return home.join(rest);
     }
     path.to_path_buf()
+}
+
+const MAX_SYMLINK_HOPS: usize = 32;
+
+/// Resolves `~`, relative components, and symlink chains (including dangling
+/// leaf symlinks whose target file has not been created yet) so that in-process
+/// manager deduplication, `.lock` files, and atomic sibling `rename` operations
+/// all target the real underlying credential file while preserving symlinks.
+pub fn resolve_canonical_auth_path(path: &Path) -> PathBuf {
+    let mut current = expand_tilde(path);
+    if !current.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        current = cwd.join(current);
+    }
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            break;
+        };
+        if !meta.file_type().is_symlink() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&current) else {
+            break;
+        };
+        current = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+    }
+    if let Ok(canon) = std::fs::canonicalize(&current) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut probe = current.as_path();
+    while let Some(name) = probe.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut rebuilt = canon_parent;
+            for part in tail.into_iter().rev() {
+                rebuilt.push(part);
+            }
+            return rebuilt;
+        }
+        probe = parent;
+    }
+    current
+}
+
+/// Ensures an OAuth token or inference endpoint uses `https://`, allowing
+/// cleartext `http://` strictly for loopback test/proxy addresses.
+pub fn validate_oauth_endpoint_url(raw_url: &str, label: &str) -> Result<()> {
+    let trimmed = raw_url.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .with_context(|| format!("Invalid {label} '{trimmed}': malformed URL"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed.host_str().unwrap_or("");
+            if host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "[::1]"
+                || host == "::1"
+            {
+                Ok(())
+            } else {
+                bail!(
+                    "{label} refuses cleartext http:// for non-loopback host '{host}'; \
+                     use https:// (or loopback 127.0.0.1 / localhost / [::1])"
+                )
+            }
+        }
+        other => bail!("{label} must use https:// (got '{other}://')"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,7 +408,8 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 pub(crate) fn lock_path_for(auth_file: &Path) -> PathBuf {
-    let mut os = auth_file.as_os_str().to_os_string();
+    let target = resolve_canonical_auth_path(auth_file);
+    let mut os = target.into_os_string();
     os.push(".lock");
     PathBuf::from(os)
 }
@@ -328,27 +424,75 @@ fn set_mode(path: &Path, mode: u32) {
 fn set_mode(_path: &Path, _mode: u32) {}
 
 pub(crate) fn ensure_private_parent(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
-        set_mode(parent, 0o700);
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if parent.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        missing.push(dir);
+        cur = dir.parent();
+    }
+    for dir in missing.into_iter().rev() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(dir) {
+                Ok(()) => set_mode(dir, 0o700),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Failed to create directory {}", dir.display()));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Failed to create directory {}", dir.display()));
+                }
+            }
+        }
     }
     Ok(())
 }
 
 pub(crate) fn acquire_lock_file_blocking(lock_path: &Path, timeout: Duration) -> Result<File> {
-    ensure_private_parent(lock_path)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts
-        .open(lock_path)
-        .with_context(|| format!("Failed to open OAuth lock file {}", lock_path.display()))?;
-    set_mode(lock_path, 0o600);
+    let file = match OpenOptions::new().read(true).write(true).open(lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ensure_private_parent(lock_path)?;
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let created = opts.open(lock_path).with_context(|| {
+                format!("Failed to open OAuth lock file {}", lock_path.display())
+            })?;
+            set_mode(lock_path, 0o600);
+            created
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("Failed to open OAuth lock file {}", lock_path.display())
+            });
+        }
+    };
     let deadline = Instant::now() + timeout;
     loop {
         match file.try_lock() {
@@ -376,16 +520,17 @@ pub(crate) fn write_credentials_atomic_blocking(
     path: &Path,
     creds: &StoredOAuthCredentials,
 ) -> Result<FileStamp> {
-    ensure_private_parent(path)?;
+    let target = resolve_canonical_auth_path(path);
+    ensure_private_parent(&target)?;
     let mut payload = serde_json::to_vec_pretty(creds)?;
     payload.push(b'\n');
 
-    let file_name = path
+    let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("openai-oauth.json");
     let nonce = encode_b64url(&random_bytes(8));
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{nonce}"));
+    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{nonce}"));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -402,21 +547,25 @@ pub(crate) fn write_credentials_atomic_blocking(
         tmp_file.write_all(&payload)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
-        std::fs::rename(&tmp_path, path).with_context(|| {
-            format!("Failed to atomically replace OAuth file {}", path.display())
+        std::fs::rename(&tmp_path, &target).with_context(|| {
+            format!(
+                "Failed to atomically replace OAuth file {}",
+                target.display()
+            )
         })?;
-        set_mode(path, 0o600);
+        set_mode(&target, 0o600);
         Ok(())
     })();
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
     }
     write_result?;
-    file_stamp(path).context("OAuth credential file disappeared immediately after write")
+    file_stamp(&target).context("OAuth credential file disappeared immediately after write")
 }
 
 /// Atomically writes `creds` to `path` with `0600` permissions (`fsync` +
-/// sibling rename).
+/// sibling rename), following any symlink at `path` so the link itself is
+/// preserved.
 pub fn save_credentials_atomic(path: &Path, creds: &StoredOAuthCredentials) -> Result<()> {
     write_credentials_atomic_blocking(path, creds).map(|_| ())
 }
@@ -424,18 +573,24 @@ pub fn save_credentials_atomic(path: &Path, creds: &StoredOAuthCredentials) -> R
 pub(crate) fn read_credentials_blocking(
     path: &Path,
 ) -> Result<Option<(StoredOAuthCredentials, FileStamp)>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    use std::io::Read;
+    let target = resolve_canonical_auth_path(path);
+    let mut file = match File::open(&target) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("Failed to read OAuth file {}", path.display()));
         }
     };
-    let stamp = file_stamp(path).unwrap_or(FileStamp {
-        modified: None,
-        len: bytes.len() as u64,
-    });
+    let meta = file.metadata().ok();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read OAuth file {}", path.display()))?;
+    let stamp = FileStamp {
+        modified: meta.as_ref().and_then(|m| m.modified().ok()),
+        len: meta.map(|m| m.len()).unwrap_or(bytes.len() as u64),
+    };
     let creds: StoredOAuthCredentials = serde_json::from_slice(&bytes)
         .with_context(|| format!("Malformed OAuth JSON in {}", path.display()))?;
     if creds.access_token.trim().is_empty() || creds.refresh_token.trim().is_empty() {
@@ -451,24 +606,37 @@ type ManagerKey = (PathBuf, String, String);
 static MANAGERS: LazyLock<Mutex<HashMap<ManagerKey, Weak<OpenAiOAuthManager>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Manages an OpenAI OAuth token store with in-process caching and cross-process
-/// serialized refresh rotation.
-pub struct OpenAiOAuthManager {
+#[derive(Clone)]
+struct CachedCredentials {
+    creds: StoredOAuthCredentials,
+    stamp: Option<FileStamp>,
+    dirty: bool,
+    replaced_refresh_token: Option<String>,
+}
+
+struct RefreshCore {
     auth_file: PathBuf,
     token_url: String,
     client_id: String,
     http: Client,
-    cached: Mutex<Option<(StoredOAuthCredentials, FileStamp)>>,
+    cached: Mutex<Option<CachedCredentials>>,
     dead_refresh_fingerprints: Mutex<HashSet<String>>,
     refresh_mutex: tokio::sync::Mutex<()>,
+}
+
+/// Manages an OpenAI OAuth token store with in-process caching, detached
+/// cancellation-safe single-use refresh rotation, and cross-process advisory
+/// file locking.
+pub struct OpenAiOAuthManager {
+    core: Arc<RefreshCore>,
 }
 
 impl fmt::Debug for OpenAiOAuthManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiOAuthManager")
-            .field("auth_file", &self.auth_file)
-            .field("token_url", &self.token_url)
-            .field("client_id", &self.client_id)
+            .field("auth_file", &self.core.auth_file)
+            .field("token_url", &self.core.token_url)
+            .field("client_id", &self.core.client_id)
             .finish()
     }
 }
@@ -484,18 +652,19 @@ impl OpenAiOAuthManager {
         )
     }
 
-    /// Returns a process-shared manager for `(auth_file, token_url, client_id)`.
+    /// Returns a process-shared manager for `(canonical(auth_file), token_url, client_id)`.
     pub fn shared_with_endpoint(
         auth_file: PathBuf,
         token_url: String,
         client_id: String,
     ) -> Result<Arc<Self>> {
-        let key = (auth_file.clone(), token_url.clone(), client_id.clone());
+        let canonical = resolve_canonical_auth_path(&auth_file);
+        let key = (canonical.clone(), token_url.clone(), client_id.clone());
         let mut map = MANAGERS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
             return Ok(existing);
         }
-        let manager = Arc::new(Self::new_unshared(auth_file, token_url, client_id)?);
+        let manager = Arc::new(Self::new_unshared(canonical, token_url, client_id)?);
         map.retain(|_, weak| weak.strong_count() > 0);
         map.insert(key, Arc::downgrade(&manager));
         Ok(manager)
@@ -504,20 +673,24 @@ impl OpenAiOAuthManager {
     /// Builds an isolated manager instance (used internally and by multi-peer
     /// concurrency tests simulating separate processes in one test binary).
     pub fn new_unshared(auth_file: PathBuf, token_url: String, client_id: String) -> Result<Self> {
+        validate_oauth_endpoint_url(&token_url, "OpenAI OAuth token URL")?;
+        let auth_file = resolve_canonical_auth_path(&auth_file);
         let http = build_oauth_http_client(REFRESH_HTTP_TIMEOUT_SECS)?;
         Ok(Self {
-            auth_file,
-            token_url,
-            client_id,
-            http,
-            cached: Mutex::new(None),
-            dead_refresh_fingerprints: Mutex::new(HashSet::new()),
-            refresh_mutex: tokio::sync::Mutex::new(()),
+            core: Arc::new(RefreshCore {
+                auth_file,
+                token_url,
+                client_id,
+                http,
+                cached: Mutex::new(None),
+                dead_refresh_fingerprints: Mutex::new(HashSet::new()),
+                refresh_mutex: tokio::sync::Mutex::new(()),
+            }),
         })
     }
 
     pub fn auth_file(&self) -> &Path {
-        &self.auth_file
+        &self.core.auth_file
     }
 
     /// Resolves valid request headers, refreshing proactively when within
@@ -525,23 +698,53 @@ impl OpenAiOAuthManager {
     /// on-disk file changed externally.
     pub async fn resolve_auth(&self) -> Result<ResolvedOAuthAuth, OpenAiCompatError> {
         let now = now_unix();
-        let disk_stamp = file_stamp(&self.auth_file);
-        if let Some(creds) = self.cached_if_fresh(disk_stamp, now, ACCESS_TOKEN_REFRESH_SKEW_SECS) {
+
+        // If an earlier rotation succeeded over HTTP but failed to flush to
+        // disk, preserve the rotated in-memory grant and retry flushing rather
+        // than re-reading the consumed token still sitting on disk.
+        if let Some(dirty_creds) = self.core.resolve_dirty_if_active().await
+            && !dirty_creds.is_expiring(now, ACCESS_TOKEN_REFRESH_SKEW_SECS)
+        {
+            return dirty_creds.to_request_headers();
+        }
+
+        let disk_stamp = file_stamp(&self.core.auth_file);
+        if let Some(creds) =
+            self.core
+                .cached_if_fresh(disk_stamp, now, ACCESS_TOKEN_REFRESH_SKEW_SECS)
+        {
             return creds.to_request_headers();
         }
 
-        let loaded = self.load_from_disk().await?;
+        let loaded = match self.core.dirty_snapshot() {
+            Some(dirty) => dirty.creds,
+            None => self.core.load_from_disk().await?,
+        };
         if !loaded.is_expiring(now, ACCESS_TOKEN_REFRESH_SKEW_SECS) {
             return loaded.to_request_headers();
         }
-        let refreshed = self
+        match self
             .refresh_serialized(
                 Some(&loaded.access_token),
                 Some(&loaded.refresh_token),
                 false,
             )
-            .await?;
-        refreshed.to_request_headers()
+            .await
+        {
+            Ok(refreshed) => refreshed.to_request_headers(),
+            Err(
+                err @ (OpenAiCompatError::TransientError(_, _)
+                | OpenAiCompatError::RateLimitExceeded(_)),
+            ) if !loaded.is_expiring(now_unix(), 0) => {
+                tracing::warn!(
+                    "{}Proactive OpenAI OAuth refresh failed transiently ({err}); \
+                     continuing with current unexpired access token",
+                    crate::ai::get_log_prefix()
+                );
+                loaded.to_request_headers()
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Forces a serialized refresh after an explicit HTTP 401 from `/responses`.
@@ -555,22 +758,143 @@ impl OpenAiOAuthManager {
         refreshed.to_request_headers()
     }
 
+    /// Runs the critical refresh section inside a detached Tokio task so that
+    /// dropping the caller future (e.g. interactive `Esc` cancellation) never
+    /// aborts an in-flight single-use token rotation before its response is
+    /// captured in memory and persisted to disk.
+    async fn refresh_serialized(
+        &self,
+        observed_access: Option<&str>,
+        observed_refresh: Option<&str>,
+        force_unauthorized: bool,
+    ) -> Result<StoredOAuthCredentials, OpenAiCompatError> {
+        let core = self.core.clone();
+        let observed_access = observed_access.map(str::to_string);
+        let observed_refresh = observed_refresh.map(str::to_string);
+        tokio::spawn(async move {
+            core.refresh_inner(
+                observed_access.as_deref(),
+                observed_refresh.as_deref(),
+                force_unauthorized,
+            )
+            .await
+        })
+        .await
+        .map_err(|e| {
+            OpenAiCompatError::TransientError(
+                Duration::from_secs(1),
+                format!("OAuth refresh background task failed: {e}"),
+            )
+        })?
+    }
+}
+
+impl RefreshCore {
+    fn dirty_snapshot(&self) -> Option<CachedCredentials> {
+        let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().filter(|c| c.dirty).cloned()
+    }
+
+    async fn resolve_dirty_if_active(&self) -> Option<StoredOAuthCredentials> {
+        self.dirty_snapshot()?;
+        let _in_proc = self.refresh_mutex.lock().await;
+        let dirty = self.dirty_snapshot()?;
+
+        let auth_file = self.auth_file.clone();
+        let lock_path = lock_path_for(&auth_file);
+        let to_flush = dirty.creds.clone();
+        let replaced_rt = dirty.replaced_refresh_token.clone();
+
+        enum FlushOutcome {
+            Flushed(FileStamp),
+            ExternalNewer(StoredOAuthCredentials, FileStamp),
+            StillDirty,
+        }
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let lock_file = acquire_lock_file_blocking(&lock_path, LOCK_ACQUIRE_TIMEOUT).ok();
+            if let Ok(Some((disk_creds, disk_stamp))) = read_credentials_blocking(&auth_file)
+                && disk_creds.refresh_token != to_flush.refresh_token
+                && replaced_rt.as_deref() != Some(disk_creds.refresh_token.as_str())
+            {
+                drop(lock_file);
+                return FlushOutcome::ExternalNewer(disk_creds, disk_stamp);
+            }
+            match write_credentials_atomic_blocking(&auth_file, &to_flush) {
+                Ok(stamp) => {
+                    drop(lock_file);
+                    FlushOutcome::Flushed(stamp)
+                }
+                Err(_) => {
+                    drop(lock_file);
+                    FlushOutcome::StillDirty
+                }
+            }
+        })
+        .await;
+
+        match outcome {
+            Ok(FlushOutcome::Flushed(stamp)) => {
+                self.store_clean_if_matching(&dirty.creds, stamp);
+                Some(dirty.creds)
+            }
+            Ok(FlushOutcome::ExternalNewer(disk_creds, disk_stamp)) => {
+                self.store_clean(disk_creds.clone(), disk_stamp);
+                Some(disk_creds)
+            }
+            Ok(FlushOutcome::StillDirty) | Err(_) => Some(dirty.creds),
+        }
+    }
+
     fn cached_if_fresh(
         &self,
         disk_stamp: Option<FileStamp>,
         now_unix: i64,
         skew_secs: i64,
     ) -> Option<StoredOAuthCredentials> {
-        let disk_stamp = disk_stamp?;
         let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        let (creds, cached_stamp) = guard.as_ref()?;
-        (*cached_stamp == disk_stamp && !creds.is_expiring(now_unix, skew_secs))
-            .then(|| creds.clone())
+        let entry = guard.as_ref()?;
+        if entry.dirty {
+            return (!entry.creds.is_expiring(now_unix, skew_secs)).then(|| entry.creds.clone());
+        }
+        let disk_stamp = disk_stamp?;
+        (entry.stamp == Some(disk_stamp) && !entry.creds.is_expiring(now_unix, skew_secs))
+            .then(|| entry.creds.clone())
     }
 
-    fn store_cached(&self, creds: StoredOAuthCredentials, stamp: FileStamp) {
+    fn store_clean(&self, creds: StoredOAuthCredentials, stamp: FileStamp) {
         let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((creds, stamp));
+        *guard = Some(CachedCredentials {
+            creds,
+            stamp: Some(stamp),
+            dirty: false,
+            replaced_refresh_token: None,
+        });
+    }
+
+    fn store_dirty(&self, creds: StoredOAuthCredentials, replaced_refresh_token: String) {
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedCredentials {
+            creds,
+            stamp: None,
+            dirty: true,
+            replaced_refresh_token: Some(replaced_refresh_token),
+        });
+    }
+
+    fn store_clean_if_matching(&self, expected: &StoredOAuthCredentials, stamp: FileStamp) {
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_none_or(|c| c.creds.refresh_token == expected.refresh_token)
+        {
+            *guard = Some(CachedCredentials {
+                creds: expected.clone(),
+                stamp: Some(stamp),
+                dirty: false,
+                replaced_refresh_token: None,
+            });
+        }
     }
 
     async fn load_from_disk(&self) -> Result<StoredOAuthCredentials, OpenAiCompatError> {
@@ -592,11 +916,11 @@ impl OpenAiOAuthManager {
                 self.auth_file.display()
             )));
         };
-        self.store_cached(creds.clone(), stamp);
+        self.store_clean(creds.clone(), stamp);
         Ok(creds)
     }
 
-    async fn refresh_serialized(
+    async fn refresh_inner(
         &self,
         observed_access: Option<&str>,
         observed_refresh: Option<&str>,
@@ -611,10 +935,26 @@ impl OpenAiOAuthManager {
             return Ok(adopted);
         }
 
+        let dirty_before_lock = self.dirty_snapshot();
+        let has_dirty = dirty_before_lock.is_some();
         let auth_file = self.auth_file.clone();
         let lock_path = lock_path_for(&auth_file);
-        let (lock_file, disk_creds, disk_stamp) = tokio::task::spawn_blocking(move || {
-            let lock_file = acquire_lock_file_blocking(&lock_path, LOCK_ACQUIRE_TIMEOUT)?;
+
+        let (lock_file, disk_loaded) = tokio::task::spawn_blocking(move || {
+            let lock_file = match acquire_lock_file_blocking(&lock_path, LOCK_ACQUIRE_TIMEOUT) {
+                Ok(file) => Some(file),
+                Err(err) => {
+                    // If the parent directory became read-only before `.lock`
+                    // existed, continue under the in-process mutex as long as
+                    // credentials can still be read from memory or disk.
+                    let readable =
+                        has_dirty || matches!(read_credentials_blocking(&auth_file), Ok(Some(_)));
+                    if !readable {
+                        return Err(err);
+                    }
+                    None
+                }
+            };
             let loaded = read_credentials_blocking(&auth_file)?;
             Ok::<_, anyhow::Error>((lock_file, loaded))
         })
@@ -625,36 +965,54 @@ impl OpenAiOAuthManager {
                 format!("OAuth lock task failed: {e}"),
             )
         })?
-        .map_err(|e| OpenAiCompatError::TransientError(Duration::from_secs(2), format!("{e:#}")))
-        .and_then(|(lock_file, loaded)| match loaded {
-            Some((creds, stamp)) => Ok((lock_file, creds, stamp)),
-            None => Err(OpenAiCompatError::AuthenticationError(format!(
-                "OpenAI subscription OAuth credentials not found at {}. \
-                 Run `sashiko auth login` (or `chassis auth login`) first.",
-                self.auth_file.display()
-            ))),
-        })?;
+        .map_err(|e| OpenAiCompatError::TransientError(Duration::from_secs(2), format!("{e:#}")))?;
+
+        let (base_creds, adoptable_from_disk) = match (dirty_before_lock, disk_loaded) {
+            (Some(dirty), Some((disk_creds, disk_stamp))) => {
+                let disk_is_stale = disk_creds.refresh_token == dirty.creds.refresh_token
+                    || dirty.replaced_refresh_token.as_deref()
+                        == Some(disk_creds.refresh_token.as_str());
+                if disk_is_stale {
+                    (dirty.creds, None)
+                } else {
+                    self.store_clean(disk_creds.clone(), disk_stamp);
+                    (disk_creds, Some(disk_stamp))
+                }
+            }
+            (Some(dirty), None) => (dirty.creds, None),
+            (None, Some((disk_creds, disk_stamp))) => (disk_creds, Some(disk_stamp)),
+            (None, None) => {
+                drop(lock_file);
+                return Err(OpenAiCompatError::AuthenticationError(format!(
+                    "OpenAI subscription OAuth credentials not found at {}. \
+                     Run `sashiko auth login` (or `chassis auth login`) first.",
+                    self.auth_file.display()
+                )));
+            }
+        };
 
         // Cross-process compare-and-adopt: if another process already rotated
         // the file while we waited for flock, adopt its pair without spending
         // the single-use refresh token a second time.
-        if should_adopt_disk(
-            &disk_creds,
-            observed_access,
-            observed_refresh,
-            force_unauthorized,
-            now,
-        ) {
+        if let Some(disk_stamp) = adoptable_from_disk
+            && should_adopt_disk(
+                &base_creds,
+                observed_access,
+                observed_refresh,
+                force_unauthorized,
+                now,
+            )
+        {
             tracing::debug!(
                 "{}Adopting OpenAI OAuth token already rotated on disk",
                 crate::ai::get_log_prefix()
             );
-            self.store_cached(disk_creds.clone(), disk_stamp);
+            self.store_clean(base_creds.clone(), disk_stamp);
             drop(lock_file);
-            return Ok(disk_creds);
+            return Ok(base_creds);
         }
 
-        let grant_fp = sha256_hex(&disk_creds.refresh_token);
+        let grant_fp = sha256_hex(&base_creds.refresh_token);
         if self.is_dead_grant(&grant_fp) {
             drop(lock_file);
             return Err(OpenAiCompatError::AuthenticationError(format!(
@@ -664,47 +1022,75 @@ impl OpenAiOAuthManager {
             )));
         }
 
-        let updated =
-            match refresh_oauth_http(&self.http, &self.token_url, &self.client_id, &disk_creds)
-                .await
-            {
-                Ok(updated) => updated,
-                Err(RefreshFailure::Permanent(msg)) => {
-                    self.mark_dead_grant(grant_fp);
-                    drop(lock_file);
-                    return Err(OpenAiCompatError::AuthenticationError(msg));
-                }
-                Err(RefreshFailure::Other(err)) => {
-                    drop(lock_file);
-                    return Err(err);
-                }
-            };
+        let effective_token_url = if self.token_url == DEFAULT_OAUTH_TOKEN_URL
+            && let Some(saved_url) = base_creds
+                .token_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            validate_oauth_endpoint_url(saved_url, "stored OpenAI OAuth token_url")
+                .map_err(|e| OpenAiCompatError::AuthenticationError(format!("{e:#}")))?;
+            saved_url
+        } else {
+            self.token_url.as_str()
+        };
+
+        let mut updated = match refresh_oauth_http(
+            &self.http,
+            effective_token_url,
+            &self.client_id,
+            &base_creds,
+        )
+        .await
+        {
+            Ok(updated) => updated,
+            Err(RefreshFailure::Permanent(msg)) => {
+                self.mark_dead_grant(grant_fp);
+                drop(lock_file);
+                return Err(OpenAiCompatError::AuthenticationError(msg));
+            }
+            Err(RefreshFailure::Other(err)) => {
+                drop(lock_file);
+                return Err(err);
+            }
+        };
+        updated.token_url = base_creds.token_url.clone();
+
+        // Commit rotated single-use credentials to memory BEFORE touching disk
+        // so a write error or abrupt teardown never loses the rotated grant.
+        self.store_dirty(updated.clone(), base_creds.refresh_token.clone());
 
         let auth_file = self.auth_file.clone();
         let to_write = updated.clone();
         let write_res = tokio::task::spawn_blocking(move || {
-            let stamp = write_credentials_atomic_blocking(&auth_file, &to_write)?;
+            let res = write_credentials_atomic_blocking(&auth_file, &to_write);
             drop(lock_file);
-            Ok::<_, anyhow::Error>(stamp)
+            res
         })
         .await;
 
-        let new_stamp = match write_res {
-            Ok(Ok(stamp)) => stamp,
+        match write_res {
+            Ok(Ok(stamp)) => {
+                self.store_clean(updated.clone(), stamp);
+            }
             Ok(Err(e)) => {
-                return Err(OpenAiCompatError::AuthenticationError(format!(
-                    "Refreshed OpenAI OAuth token could not be persisted: {e:#}"
-                )));
+                tracing::warn!(
+                    "{}Refreshed OpenAI OAuth token in memory, but persisting to {} failed \
+                     (keeping rotated grant in memory and will retry): {e:#}",
+                    crate::ai::get_log_prefix(),
+                    self.auth_file.display()
+                );
             }
             Err(e) => {
-                return Err(OpenAiCompatError::TransientError(
-                    Duration::from_secs(1),
-                    format!("OAuth atomic write task panicked: {e}"),
-                ));
+                tracing::warn!(
+                    "{}OAuth atomic write worker failed after in-memory rotation ({e}); \
+                     keeping rotated grant in memory",
+                    crate::ai::get_log_prefix()
+                );
             }
-        };
+        }
 
-        self.store_cached(updated.clone(), new_stamp);
         Ok(updated)
     }
 
@@ -714,10 +1100,10 @@ impl OpenAiOAuthManager {
         force_unauthorized: bool,
         now_unix: i64,
     ) -> Option<StoredOAuthCredentials> {
-        let disk_stamp = file_stamp(&self.auth_file)?;
+        let disk_stamp = file_stamp(&self.auth_file);
         let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        let (creds, cached_stamp) = guard.as_ref()?;
-        if *cached_stamp != disk_stamp {
+        let entry = guard.as_ref()?;
+        if !entry.dirty && (disk_stamp.is_none() || entry.stamp != disk_stamp) {
             return None;
         }
         let skew = if force_unauthorized {
@@ -725,15 +1111,15 @@ impl OpenAiOAuthManager {
         } else {
             ACCESS_TOKEN_REFRESH_SKEW_SECS
         };
-        if creds.is_expiring(now_unix, skew) {
+        if entry.creds.is_expiring(now_unix, skew) {
             return None;
         }
         if let Some(obs) = observed_access
-            && creds.access_token == obs
+            && entry.creds.access_token == obs
         {
             return None;
         }
-        Some(creds.clone())
+        Some(entry.creds.clone())
     }
 
     fn is_dead_grant(&self, fingerprint: &str) -> bool {
@@ -781,16 +1167,16 @@ async fn refresh_oauth_http(
     client_id: &str,
     current: &StoredOAuthCredentials,
 ) -> std::result::Result<StoredOAuthCredentials, RefreshFailure> {
-    let body = form_urlencode(&[
-        ("grant_type", "refresh_token"),
-        ("client_id", client_id),
-        ("refresh_token", current.refresh_token.trim()),
-    ]);
+    let payload = serde_json::json!({
+        "client_id": client_id,
+        "grant_type": "refresh_token",
+        "refresh_token": current.refresh_token.trim(),
+    });
     let res = http
         .post(token_url)
-        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .body(body)
+        .json(&payload)
         .send()
         .await
         .map_err(|e| {
@@ -877,7 +1263,7 @@ fn classify_oauth_rejection(status: reqwest::StatusCode, raw: &[u8]) -> RefreshF
             | "invalid_refresh_token"
             | "refresh_token_expired"
             | "refresh_token_invalidated"
-    ) || matches!(status.as_u16(), 401 | 403);
+    ) || status == reqwest::StatusCode::UNAUTHORIZED;
 
     let msg = format!(
         "OpenAI OAuth token refresh failed (HTTP {}): {summary}. \
@@ -886,6 +1272,14 @@ fn classify_oauth_rejection(status: reqwest::StatusCode, raw: &[u8]) -> RefreshF
     );
     if is_permanent {
         RefreshFailure::Permanent(msg)
+    } else if matches!(status.as_u16(), 403 | 408 | 409) {
+        RefreshFailure::Other(OpenAiCompatError::TransientError(
+            Duration::from_secs(10),
+            format!(
+                "OpenAI OAuth token server HTTP {}: {summary}",
+                status.as_u16()
+            ),
+        ))
     } else {
         RefreshFailure::Other(OpenAiCompatError::AuthenticationError(msg))
     }

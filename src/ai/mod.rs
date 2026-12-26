@@ -663,6 +663,14 @@ where
                 if has_extra_headers {
                     return Ok(());
                 }
+                let home_override = env("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .filter(|s| !s.is_empty())
+                            .map(std::path::PathBuf::from)
+                    });
                 let env_path = env(openai_oauth::OPENAI_OAUTH_FILE_ENV)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -670,6 +678,7 @@ where
                 let oauth_path = compat_cfg
                     .and_then(|c| c.oauth_file.clone())
                     .or(env_path)
+                    .map(|p| openai_oauth::expand_tilde_with(&p, home_override.as_deref()))
                     .or_else(|| {
                         crate::utils::state_home()
                             .ok()
@@ -1329,6 +1338,10 @@ pub fn create_provider_from_ai_with_options(
                         let base_url = compat
                             .and_then(|c| c.base_url.clone())
                             .unwrap_or_else(|| openai_oauth::CODEX_RESPONSES_BASE_URL.to_string());
+                        openai_oauth::validate_oauth_endpoint_url(
+                            &base_url,
+                            "OpenAI OAuth base_url",
+                        )?;
                         let oauth_file = openai_oauth::resolve_oauth_file(
                             compat.and_then(|c| c.oauth_file.as_deref()),
                             "sashiko",
@@ -2704,6 +2717,7 @@ mod tests {
                 account_id: None,
                 residency: None,
                 last_refresh: None,
+                token_url: None,
             },
         )?;
         validate_provider_credentials_with(&settings.ai, |_| None, false)?;

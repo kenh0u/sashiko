@@ -39,7 +39,9 @@ pub(crate) fn mint_fake_jwt(account_id: &str, residency: Option<&str>, exp: i64)
     format!("{header}.{payload}.{sig}")
 }
 
-async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
+async fn read_http_request_with_headers(
+    sock: &mut tokio::net::TcpStream,
+) -> (String, String, String) {
     let mut buf = vec![0u8; 32768];
     let mut n = 0;
     loop {
@@ -61,11 +63,20 @@ async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, String)
                 .unwrap_or(0);
             if tail.len() >= content_len {
                 let first_line = head.lines().next().unwrap_or("").to_string();
-                return (first_line, tail[..content_len].to_string());
+                return (
+                    first_line,
+                    head.to_string(),
+                    tail[..content_len].to_string(),
+                );
             }
         }
     }
-    (String::new(), String::new())
+    (String::new(), String::new(), String::new())
+}
+
+async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
+    let (line, _head, body) = read_http_request_with_headers(sock).await;
+    (line, body)
 }
 
 async fn write_json_reply(sock: &mut tokio::net::TcpStream, status: u16, body: &Value) {
@@ -110,6 +121,7 @@ fn debug_output_never_exposes_raw_tokens() {
         account_id: Some("acct_1234567890".to_string()),
         residency: None,
         last_refresh: None,
+        token_url: None,
     };
     let dbg = format!("{creds:?}");
     assert!(!dbg.contains("secret_access_value"));
@@ -136,6 +148,7 @@ fn atomic_write_creates_0600_file_and_status_stays_read_only() {
         account_id: Some("acct_test_123456".to_string()),
         residency: Some("us".to_string()),
         last_refresh: Some("2026-12-25T00:00:00Z".to_string()),
+        token_url: None,
     };
     write_credentials_atomic_blocking(&auth_file, &creds).unwrap();
 
@@ -195,6 +208,7 @@ async fn concurrent_single_use_refresh_rotates_once_and_peers_adopt() {
         account_id: Some("acct_concurrent".to_string()),
         residency: Some("us".to_string()),
         last_refresh: None,
+        token_url: None,
     };
     write_credentials_atomic_blocking(&auth_file, &initial).unwrap();
 
@@ -210,13 +224,21 @@ async fn concurrent_single_use_refresh_rotates_once_and_peers_adopt() {
     tokio::spawn(async move {
         let active_rt = Mutex::new("rt_gen_0".to_string());
         while let Ok((mut sock, _)) = listener.accept().await {
-            let (_line, body) = read_http_request(&mut sock).await;
+            let (_line, head, body) = read_http_request_with_headers(&mut sock).await;
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("content-type: application/json"),
+                "refresh must post JSON matching codex-rs: {head}"
+            );
             calls_srv.fetch_add(1, Ordering::SeqCst);
             // Hold the response briefly so concurrent peers pile up on both
             // the in-process mutex and the cross-instance file lock.
             tokio::time::sleep(Duration::from_millis(60)).await;
             let expected = active_rt.lock().unwrap().clone();
-            if body.contains(&format!("refresh_token={expected}")) {
+            let parsed: Value = serde_json::from_str(&body).unwrap_or_default();
+            if parsed["grant_type"].as_str() == Some("refresh_token")
+                && parsed["refresh_token"].as_str() == Some(expected.as_str())
+            {
                 *active_rt.lock().unwrap() = "rt_gen_1".to_string();
                 write_json_reply(
                     &mut sock,
@@ -314,6 +336,7 @@ async fn refresh_429_is_rate_limit_while_reused_grant_is_memoized_until_relogin(
         account_id: None,
         residency: None,
         last_refresh: None,
+        token_url: None,
     };
     write_credentials_atomic_blocking(&auth_file, &initial).unwrap();
 
@@ -373,6 +396,7 @@ async fn refresh_429_is_rate_limit_while_reused_grant_is_memoized_until_relogin(
         account_id: Some("acct_relogin".to_string()),
         residency: None,
         last_refresh: None,
+        token_url: None,
     };
     write_credentials_atomic_blocking(&auth_file, &relogin).unwrap();
     let ok = mgr.resolve_auth().await.expect("hot-reloads fresh login");
@@ -464,4 +488,499 @@ async fn device_code_login_polls_until_approved_and_saves_credentials() {
 
     assert!(logout(&auth_file).await.unwrap());
     assert!(!auth_file.exists());
+}
+
+/// M-1 (1/2): Dropping/cancelling a caller mid-refresh (`Esc`) must NOT abort
+/// the detached single-use token rotation or lose the rotated refresh token.
+#[tokio::test]
+async fn mid_refresh_caller_cancellation_persists_rotated_single_use_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("cancel-oauth.json");
+    let expired_at = now_unix() - 30;
+    let initial = StoredOAuthCredentials {
+        version: 1,
+        access_token: mint_fake_jwt("acct_cancel", None, expired_at),
+        refresh_token: "rt_cancel_0".to_string(),
+        expires_at: Some(expired_at),
+        account_id: None,
+        residency: None,
+        last_refresh: None,
+        token_url: None,
+    };
+    write_credentials_atomic_blocking(&auth_file, &initial).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = refresh_calls.clone();
+
+    let fresh_exp = now_unix() + 3600;
+    let rotated_jwt = mint_fake_jwt("acct_cancel", None, fresh_exp);
+    let rotated_srv = rotated_jwt.clone();
+
+    tokio::spawn(async move {
+        let consumed = std::sync::atomic::AtomicBool::new(false);
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (_line, body) = read_http_request(&mut sock).await;
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            let parsed: Value = serde_json::from_str(&body).unwrap_or_default();
+            let was_used = consumed.swap(true, Ordering::SeqCst);
+
+            // Delay the HTTP response so the first caller drops mid-flight.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if !was_used && parsed["refresh_token"].as_str() == Some("rt_cancel_0") {
+                write_json_reply(
+                    &mut sock,
+                    200,
+                    &json!({
+                        "access_token": rotated_srv,
+                        "refresh_token": "rt_cancel_1",
+                        "expires_in": 3600,
+                    }),
+                )
+                .await;
+            } else {
+                write_json_reply(
+                    &mut sock,
+                    400,
+                    &json!({
+                        "error": {
+                            "code": "refresh_token_reused",
+                            "message": "single-use refresh token replayed"
+                        }
+                    }),
+                )
+                .await;
+            }
+        }
+    });
+
+    let mgr = OpenAiOAuthManager::new_unshared(
+        auth_file.clone(),
+        format!("http://{addr}/oauth/token"),
+        CODEX_OAUTH_CLIENT_ID.to_string(),
+    )
+    .unwrap();
+
+    // Cancel caller 1 after 25ms while the 120ms HTTP refresh is in flight.
+    let cancelled = tokio::time::timeout(Duration::from_millis(25), mgr.resolve_auth()).await;
+    assert!(cancelled.is_err(), "caller 1 must cancel mid-refresh");
+
+    // Caller 2 immediately requests auth: it waits on the detached rotation and
+    // adopts rt_cancel_1 without replaying rt_cancel_0.
+    let resolved = mgr
+        .resolve_auth()
+        .await
+        .expect("subsequent caller adopts detached rotation");
+    assert_eq!(resolved.access_token, rotated_jwt);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    let (disk, _) = read_credentials_blocking(&auth_file).unwrap().unwrap();
+    assert_eq!(disk.refresh_token, "rt_cancel_1");
+    assert_eq!(disk.access_token, rotated_jwt);
+}
+
+/// M-1 (2/2): If persisting a rotated token fails (e.g. read-only directory),
+/// the manager must retain the dirty rotated grant in memory rather than
+/// discarding it, and flush it to disk once write access recovers.
+#[cfg(unix)]
+#[tokio::test]
+async fn refresh_survives_disk_write_failure_in_memory_and_flushes_on_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("ro_state");
+    let auth_file = state_dir.join("openai-oauth.json");
+    let expired_at = now_unix() - 30;
+    let initial = StoredOAuthCredentials {
+        version: 1,
+        access_token: mint_fake_jwt("acct_ro", None, expired_at),
+        refresh_token: "rt_ro_0".to_string(),
+        expires_at: Some(expired_at),
+        account_id: None,
+        residency: None,
+        last_refresh: None,
+        token_url: None,
+    };
+    write_credentials_atomic_blocking(&auth_file, &initial).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = refresh_calls.clone();
+    let fresh_exp = now_unix() + 3600;
+    let rotated_jwt = mint_fake_jwt("acct_ro", None, fresh_exp);
+    let rotated_srv = rotated_jwt.clone();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (_line, body) = read_http_request(&mut sock).await;
+        calls_srv.fetch_add(1, Ordering::SeqCst);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["refresh_token"].as_str(), Some("rt_ro_0"));
+        write_json_reply(
+            &mut sock,
+            200,
+            &json!({
+                "access_token": rotated_srv,
+                "refresh_token": "rt_ro_1",
+                "expires_in": 3600,
+            }),
+        )
+        .await;
+    });
+
+    let mgr = OpenAiOAuthManager::new_unshared(
+        auth_file.clone(),
+        format!("http://{addr}/oauth/token"),
+        CODEX_OAUTH_CLIENT_ID.to_string(),
+    )
+    .unwrap();
+
+    // Freeze directory permissions so atomic temp-file creation fails.
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let res1 = mgr
+        .resolve_auth()
+        .await
+        .expect("in-memory rotated token must serve the active request despite write failure");
+    assert_eq!(res1.access_token, rotated_jwt);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    // On-disk file still holds the pre-rotation grant because the directory is 0500.
+    let (stale_disk, _) = read_credentials_blocking(&auth_file).unwrap().unwrap();
+    assert_eq!(stale_disk.refresh_token, "rt_ro_0");
+
+    // A second call while still read-only must keep serving the dirty in-memory
+    // token instead of clobbering it with stale_disk.
+    let res2 = mgr.resolve_auth().await.unwrap();
+    assert_eq!(res2.access_token, rotated_jwt);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+    // Restore write permission; the next resolve_auth flushes the dirty grant.
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let res3 = mgr.resolve_auth().await.unwrap();
+    assert_eq!(res3.access_token, rotated_jwt);
+
+    let (flushed_disk, _) = read_credentials_blocking(&auth_file).unwrap().unwrap();
+    assert_eq!(flushed_disk.refresh_token, "rt_ro_1");
+    assert_eq!(flushed_disk.access_token, rotated_jwt);
+}
+
+/// m-1 / J-2 & m-8: Bare HTTP 403 on `/oauth/token` (e.g. Cloudflare block) is
+/// transient and must not poison the grant, and a transient 503 during the
+/// 120s proactive skew window falls back to the still-unexpired access token.
+#[tokio::test]
+async fn uncoded_403_on_refresh_is_transient_and_proactive_skew_503_uses_valid_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("skew-oauth.json");
+    // Expiring in 60s: inside ACCESS_TOKEN_REFRESH_SKEW_SECS (120s), not yet expired.
+    let soon_exp = now_unix() + 60;
+    let valid_jwt = mint_fake_jwt("acct_skew", None, soon_exp);
+    let initial = StoredOAuthCredentials {
+        version: 1,
+        access_token: valid_jwt.clone(),
+        refresh_token: "rt_skew_0".to_string(),
+        expires_at: Some(soon_exp),
+        account_id: None,
+        residency: None,
+        last_refresh: None,
+        token_url: None,
+    };
+    write_credentials_atomic_blocking(&auth_file, &initial).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fresh_exp = now_unix() + 3600;
+    let rotated_jwt = mint_fake_jwt("acct_skew", None, fresh_exp);
+    let rotated_srv = rotated_jwt.clone();
+
+    tokio::spawn(async move {
+        // 1st hit: 503 during proactive skew -> caller falls back to valid_jwt
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s1).await;
+        write_json_reply(&mut s1, 503, &json!({"error": "upstream unavailable"})).await;
+
+        // 2nd hit: bare 403 (WAF / proxy) -> transient, does NOT poison grant
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let _ = read_http_request(&mut s2).await;
+        let html = "<html><body>403 Forbidden</body></html>";
+        let resp = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        s2.write_all(resp.as_bytes()).await.unwrap();
+        s2.shutdown().await.unwrap();
+
+        // 3rd hit: 200 rotation succeeds because rt_skew_0 was NOT poisoned!
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let (_line, body) = read_http_request(&mut s3).await;
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["refresh_token"].as_str(), Some("rt_skew_0"));
+        write_json_reply(
+            &mut s3,
+            200,
+            &json!({
+                "access_token": rotated_srv,
+                "refresh_token": "rt_skew_1",
+                "expires_in": 3600,
+            }),
+        )
+        .await;
+    });
+
+    let mgr = OpenAiOAuthManager::new_unshared(
+        auth_file,
+        format!("http://{addr}/oauth/token"),
+        CODEX_OAUTH_CLIENT_ID.to_string(),
+    )
+    .unwrap();
+
+    // 1st call: 503 during proactive skew falls back to current unexpired JWT.
+    let fallback_ok = mgr
+        .resolve_auth()
+        .await
+        .expect("proactive skew 503 falls back to unexpired token");
+    assert_eq!(fallback_ok.access_token, valid_jwt);
+
+    // 2nd call via explicit 401 refresh: bare 403 surfaces as TransientError.
+    let err_403 = mgr
+        .refresh_after_unauthorized(&valid_jwt)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_403, OpenAiCompatError::TransientError(_, _)),
+        "uncoded 403 must be transient, got {err_403:?}"
+    );
+
+    // 3rd call: grant was not poisoned, so retry rotates cleanly.
+    let rotated_ok = mgr
+        .refresh_after_unauthorized(&valid_jwt)
+        .await
+        .expect("retry after transient 403 rotates cleanly");
+    assert_eq!(rotated_ok.access_token, rotated_jwt);
+}
+
+/// m-2, m-3, m-10: Existing parent directory permissions are never altered,
+/// atomic writes replace via inode rename rather than in-place mutation, and
+/// symlinked auth files preserve the symlink and deduplicate shared managers.
+#[cfg(unix)]
+#[test]
+fn atomic_rename_preserves_existing_parent_mode_hardlink_inode_and_symlinks() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing_parent = dir.path().join("existing_0755");
+    std::fs::create_dir(&existing_parent).unwrap();
+    std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let real_file = existing_parent.join("target-oauth.json");
+    let link_dir = dir.path().join("links");
+    std::fs::create_dir(&link_dir).unwrap();
+    let symlink_file = link_dir.join("link-oauth.json");
+    // Create dangling symlink BEFORE real_file exists.
+    std::os::unix::fs::symlink(&real_file, &symlink_file).unwrap();
+
+    let exp = now_unix() + 1800;
+    let v1 = StoredOAuthCredentials {
+        version: 1,
+        access_token: mint_fake_jwt("acct_v1", None, exp),
+        refresh_token: "rt_v1".to_string(),
+        expires_at: Some(exp),
+        account_id: None,
+        residency: None,
+        last_refresh: None,
+        token_url: None,
+    };
+    save_credentials_atomic(&symlink_file, &v1).unwrap();
+
+    // Existing parent directory mode (0755) must NOT be altered to 0700 (m-2).
+    let parent_mode = std::fs::metadata(&existing_parent)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(parent_mode, 0o755);
+
+    // Symlink itself must remain a symlink while real_file was created 0600 (m-3).
+    assert!(
+        std::fs::symlink_metadata(&symlink_file)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(real_file.is_file());
+
+    // Hardlink real_file to prove atomic rename allocates a new inode rather
+    // than overwriting the existing inode in place (m-10).
+    let hardlink_probe = existing_parent.join("hardlink-probe.json");
+    std::fs::hard_link(&real_file, &hardlink_probe).unwrap();
+    let old_ino = std::fs::metadata(&real_file).unwrap().ino();
+
+    let mut v2 = v1.clone();
+    v2.refresh_token = "rt_v2_atomic".to_string();
+    save_credentials_atomic(&symlink_file, &v2).unwrap();
+
+    let new_ino = std::fs::metadata(&real_file).unwrap().ino();
+    assert_ne!(
+        old_ino, new_ino,
+        "atomic sibling rename must replace the directory entry with a new inode"
+    );
+    let (probe_creds, _) = read_credentials_blocking(&hardlink_probe).unwrap().unwrap();
+    assert_eq!(probe_creds.refresh_token, "rt_v1");
+    let (live_creds, _) = read_credentials_blocking(&symlink_file).unwrap().unwrap();
+    assert_eq!(live_creds.refresh_token, "rt_v2_atomic");
+
+    // Shared manager registry deduplicates symlink path and target path (m-3).
+    let mgr_via_link = OpenAiOAuthManager::shared(symlink_file.clone()).unwrap();
+    let mgr_via_real = OpenAiOAuthManager::shared(real_file.clone()).unwrap();
+    assert!(Arc::ptr_eq(&mgr_via_link, &mgr_via_real));
+}
+
+/// m-7, m-10, i-2, i-4: End-to-end browser loopback PKCE flow verifies
+/// `http://127.0.0.1:{port}/auth/callback`, survives both a silent preconnect
+/// socket and a wrong-`state` probe without aborting, and persists the custom
+/// issuer's `token_url` for subsequent refreshes.
+#[tokio::test]
+async fn browser_pkce_login_handles_silent_socket_and_bad_state_with_127_0_0_1_redirect() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("browser-oauth.json");
+
+    let issuer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer_addr = issuer_listener.local_addr().unwrap();
+    let fresh_exp = now_unix() + 7200;
+    let minted_jwt = mint_fake_jwt("acct_browser_pkce", Some("us"), fresh_exp);
+    let jwt_srv = minted_jwt.clone();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = issuer_listener.accept().await.unwrap();
+        let (line, body) = read_http_request(&mut sock).await;
+        assert!(line.contains("POST /oauth/token"));
+        assert!(body.contains("grant_type=authorization_code"));
+        assert!(body.contains("code=pkce_good_code"));
+        assert!(body.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
+        assert!(body.contains("code_verifier="));
+        write_json_reply(
+            &mut sock,
+            200,
+            &json!({
+                "access_token": jwt_srv,
+                "refresh_token": "rt_browser_1",
+                "expires_in": 7200,
+            }),
+        )
+        .await;
+    });
+
+    // Reserve an ephemeral port, drop it right before passing to BrowserLoginOptions
+    // so we do not collide with a live developer session on 1455/1457.
+    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let cb_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let mut opts = BrowserLoginOptions::new(auth_file.clone());
+    opts.issuer = format!("http://{issuer_addr}");
+    opts.open_browser = false;
+    opts.timeout = Duration::from_secs(10);
+    opts.ports = vec![cb_port];
+
+    let outcome = login_browser_pkce(&opts, |authorize_url, redirect_uri, opened| {
+        assert!(!opened);
+        assert_eq!(redirect_uri, format!("http://127.0.0.1:{cb_port}/auth/callback"));
+        let parsed = reqwest::Url::parse(authorize_url).unwrap();
+        let state = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .expect("authorize URL carries state");
+
+        tokio::spawn(async move {
+            // 1. Open a silent preconnect TCP socket that never sends bytes.
+            let _silent = tokio::net::TcpStream::connect(("127.0.0.1", cb_port))
+                .await
+                .unwrap();
+
+            // 2. Send a bogus state probe; server returns 400 and keeps listening.
+            let mut bad = tokio::net::TcpStream::connect(("127.0.0.1", cb_port))
+                .await
+                .unwrap();
+            bad.write_all(
+                b"GET /auth/callback?code=evil&state=wrong_state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut bad_resp = vec![0u8; 512];
+            let n = bad.read(&mut bad_resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&bad_resp[..n]).starts_with("HTTP/1.1 400"));
+
+            // 3. Send the authentic OAuth redirect while `_silent` is still open.
+            let mut good = tokio::net::TcpStream::connect(("127.0.0.1", cb_port))
+                .await
+                .unwrap();
+            let req = format!(
+                "GET /auth/callback?code=pkce_good_code&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            );
+            good.write_all(req.as_bytes()).await.unwrap();
+            let mut good_resp = vec![0u8; 512];
+            let n2 = good.read(&mut good_resp).await.unwrap();
+            assert!(String::from_utf8_lossy(&good_resp[..n2]).starts_with("HTTP/1.1 200"));
+        });
+    })
+    .await
+    .expect("browser PKCE login succeeds despite silent socket and wrong-state probe");
+
+    assert_eq!(outcome.flow, "browser_pkce");
+    let (saved, _) = read_credentials_blocking(&auth_file).unwrap().unwrap();
+    assert_eq!(saved.access_token, minted_jwt);
+    assert_eq!(saved.refresh_token, "rt_browser_1");
+    assert_eq!(
+        saved.token_url.as_deref(),
+        Some(format!("http://{issuer_addr}/oauth/token").as_str())
+    );
+}
+
+/// i-4 & m-4: Non-loopback cleartext HTTP OAuth endpoints are rejected, and
+/// `validate_provider_credentials_with` expands `~/...` paths.
+#[test]
+fn non_loopback_http_rejected_and_tilde_oauth_file_validates() {
+    let err = OpenAiOAuthManager::new_unshared(
+        PathBuf::from("/tmp/unused-oauth.json"),
+        "http://example.com/oauth/token".to_string(),
+        CODEX_OAUTH_CLIENT_ID.to_string(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("refuses cleartext http://"));
+
+    let home = tempfile::tempdir().unwrap();
+    let state_file = home.path().join("custom").join("openai-oauth.json");
+    let exp = now_unix() + 600;
+    write_credentials_atomic_blocking(
+        &state_file,
+        &StoredOAuthCredentials {
+            version: 1,
+            access_token: mint_fake_jwt("acct_tilde", None, exp),
+            refresh_token: "rt_tilde".to_string(),
+            expires_at: Some(exp),
+            account_id: None,
+            residency: None,
+            last_refresh: None,
+            token_url: None,
+        },
+    )
+    .unwrap();
+
+    let mut settings = crate::settings::Settings::new().unwrap();
+    settings.ai.provider = "openai-codex".to_string();
+    settings.ai.model = "gpt-5.4".to_string();
+    let home_str = home.path().to_string_lossy().to_string();
+    crate::ai::validate_provider_credentials_with(
+        &settings.ai,
+        |key| match key {
+            "HOME" => Some(home_str.clone()),
+            "OPENAI_OAUTH_FILE" => Some("~/custom/openai-oauth.json".to_string()),
+            _ => None,
+        },
+        false,
+    )
+    .expect("tilde path in OPENAI_OAUTH_FILE must expand against HOME");
 }

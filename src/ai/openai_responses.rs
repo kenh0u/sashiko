@@ -2717,6 +2717,7 @@ mod tests {
                 account_id: Some("acct_initial".to_string()),
                 residency: Some("us".to_string()),
                 last_refresh: None,
+                token_url: None,
             },
         )
         .unwrap();
@@ -2730,7 +2731,7 @@ mod tests {
             let mut buf = vec![0u8; 8192];
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(req.contains("refresh_token=rt_v1"), "{req}");
+            assert!(req.contains("\"refresh_token\":\"rt_v1\""), "{req}");
             let body = json!({
                 "access_token": jwt_v2_for_token,
                 "refresh_token": "rt_v2",
