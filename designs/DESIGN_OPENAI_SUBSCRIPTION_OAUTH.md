@@ -169,8 +169,10 @@ configuration and CLI wiring in **`chassis`** (`egmnt` route/settings mapping
           release locks, and return the adopted token **without calling
           `POST /oauth/token`**.
      5. Otherwise perform `POST https://auth.openai.com/oauth/token` inside a
-        detached `tokio::spawn` task (so interactive caller cancellation never
-        aborts an in-flight single-use rotation before persistence) with JSON
+        task on a process-lifetime runtime owned by this module (so neither
+        interactive caller cancellation nor teardown of the per-call runtime an
+        embedder such as `chassis` drives it from ever aborts an in-flight
+        single-use rotation before persistence) with JSON
         `{client_id, grant_type: "refresh_token", refresh_token}` (bounded
         `64 KiB` response read, `20s` timeout) while still holding the lock:
         - On `200 OK`: extract `access_token`, new `refresh_token` (falling

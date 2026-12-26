@@ -490,97 +490,127 @@ async fn device_code_login_polls_until_approved_and_saves_credentials() {
     assert!(!auth_file.exists());
 }
 
-/// M-1 (1/2): Dropping/cancelling a caller mid-refresh (`Esc`) must NOT abort
-/// the detached single-use token rotation or lose the rotated refresh token.
-#[tokio::test]
-async fn mid_refresh_caller_cancellation_persists_rotated_single_use_token() {
-    let dir = tempfile::tempdir().unwrap();
-    let auth_file = dir.path().join("cancel-oauth.json");
-    let expired_at = now_unix() - 30;
+/// Holds back the first answer of [`single_use_token_server`].
+#[derive(Clone, Default)]
+struct HeldAnswer {
+    /// Signalled once the server has consumed the first refresh token.
+    consumed: Arc<tokio::sync::Notify>,
+    /// Lets the first answer go out.
+    release: Arc<tokio::sync::Notify>,
+}
+
+/// Token endpoint that rotates `rt_N` to `at_N+1` / `rt_N+1` and rejects any
+/// other token as reused.  Returns its URL and the refresh tokens presented.
+async fn single_use_token_server(
+    expires_in: i64,
+    held: Option<HeldAnswer>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
+    let presented = Arc::new(Mutex::new(Vec::<String>::new()));
+    let presented_srv = presented.clone();
+    let generation = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (presented, generation, held) =
+                (presented_srv.clone(), generation.clone(), held.clone());
+            tokio::spawn(async move {
+                let (_line, body) = read_http_request(&mut sock).await;
+                let parsed: Value = serde_json::from_str(&body).unwrap_or_default();
+                let token = parsed["refresh_token"].as_str().unwrap_or("").to_string();
+                presented.lock().unwrap().push(token.clone());
+                let current = generation.load(Ordering::SeqCst);
+                if token != format!("rt_{current}") {
+                    let reused = json!({"error": {"code": "refresh_token_reused"}});
+                    write_json_reply(&mut sock, 400, &reused).await;
+                    return;
+                }
+                let next = current + 1;
+                generation.store(next, Ordering::SeqCst);
+                if let Some(held) = held.filter(|_| current == 0) {
+                    held.consumed.notify_one();
+                    held.release.notified().await;
+                }
+                let rotated = json!({
+                    "access_token": format!("at_{next}"),
+                    "refresh_token": format!("rt_{next}"),
+                    "expires_in": expires_in,
+                });
+                write_json_reply(&mut sock, 200, &rotated).await;
+            });
+        }
+    });
+    (url, presented)
+}
+
+/// The grant `at_0` / `rt_0`, already expired, saved at `auth_file`.
+fn save_expired_grant(auth_file: &Path) {
     let initial = StoredOAuthCredentials {
         version: 1,
-        access_token: mint_fake_jwt("acct_cancel", None, expired_at),
-        refresh_token: "rt_cancel_0".to_string(),
-        expires_at: Some(expired_at),
+        access_token: "at_0".to_string(),
+        refresh_token: "rt_0".to_string(),
+        expires_at: Some(now_unix() - 30),
         account_id: None,
         residency: None,
         last_refresh: None,
         token_url: None,
     };
-    write_credentials_atomic_blocking(&auth_file, &initial).unwrap();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let refresh_calls = Arc::new(AtomicUsize::new(0));
-    let calls_srv = refresh_calls.clone();
-
-    let fresh_exp = now_unix() + 3600;
-    let rotated_jwt = mint_fake_jwt("acct_cancel", None, fresh_exp);
-    let rotated_srv = rotated_jwt.clone();
-
-    tokio::spawn(async move {
-        let consumed = std::sync::atomic::AtomicBool::new(false);
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let (_line, body) = read_http_request(&mut sock).await;
-            calls_srv.fetch_add(1, Ordering::SeqCst);
-            let parsed: Value = serde_json::from_str(&body).unwrap_or_default();
-            let was_used = consumed.swap(true, Ordering::SeqCst);
-
-            // Delay the HTTP response so the first caller drops mid-flight.
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            if !was_used && parsed["refresh_token"].as_str() == Some("rt_cancel_0") {
-                write_json_reply(
-                    &mut sock,
-                    200,
-                    &json!({
-                        "access_token": rotated_srv,
-                        "refresh_token": "rt_cancel_1",
-                        "expires_in": 3600,
-                    }),
-                )
-                .await;
-            } else {
-                write_json_reply(
-                    &mut sock,
-                    400,
-                    &json!({
-                        "error": {
-                            "code": "refresh_token_reused",
-                            "message": "single-use refresh token replayed"
-                        }
-                    }),
-                )
-                .await;
-            }
-        }
-    });
-
-    let mgr = OpenAiOAuthManager::new_unshared(
-        auth_file.clone(),
-        format!("http://{addr}/oauth/token"),
-        CODEX_OAUTH_CLIENT_ID.to_string(),
-    )
-    .unwrap();
-
-    // Cancel caller 1 after 25ms while the 120ms HTTP refresh is in flight.
-    let cancelled = tokio::time::timeout(Duration::from_millis(25), mgr.resolve_auth()).await;
-    assert!(cancelled.is_err(), "caller 1 must cancel mid-refresh");
-
-    // Caller 2 immediately requests auth: it waits on the detached rotation and
-    // adopts rt_cancel_1 without replaying rt_cancel_0.
-    let resolved = mgr
-        .resolve_auth()
-        .await
-        .expect("subsequent caller adopts detached rotation");
-    assert_eq!(resolved.access_token, rotated_jwt);
-    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
-
-    let (disk, _) = read_credentials_blocking(&auth_file).unwrap().unwrap();
-    assert_eq!(disk.refresh_token, "rt_cancel_1");
-    assert_eq!(disk.access_token, rotated_jwt);
+    write_credentials_atomic_blocking(auth_file, &initial).unwrap();
 }
 
-/// M-1 (2/2): If persisting a rotated token fails (e.g. read-only directory),
+fn refresh_token_on_disk(auth_file: &Path) -> String {
+    let (disk, _) = read_credentials_blocking(auth_file).unwrap().unwrap();
+    disk.refresh_token
+}
+
+/// Drives `fut` the way a chassis session worker does: on a runtime built for
+/// this one call and dropped, with everything spawned on it, on return.
+fn block_on_one_shot_runtime<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(fut)
+}
+
+/// R-1: A caller cancelled mid-refresh (`Esc`) takes its whole runtime down
+/// with it.  The rotation must still finish, because the server has already
+/// consumed the old refresh token by then.
+#[tokio::test]
+async fn mid_refresh_caller_runtime_teardown_persists_rotated_single_use_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("cancel-oauth.json");
+    save_expired_grant(&auth_file);
+    let held = HeldAnswer::default();
+    let (url, presented) = single_use_token_server(3600, Some(held.clone())).await;
+    let mgr =
+        OpenAiOAuthManager::new_unshared(auth_file.clone(), url, CODEX_OAUTH_CLIENT_ID.to_string())
+            .unwrap();
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        // Turn 1: cancelled once the server has consumed the token.
+        block_on_one_shot_runtime(async {
+            tokio::select! {
+                _ = held.consumed.notified() => {}
+                res = mgr.resolve_auth() => panic!("refresh answered too early: {res:?}"),
+            }
+        });
+        held.release.notify_one();
+        // Turn 2: a new runtime, as for the next prompt.
+        let _ = done_tx.send(block_on_one_shot_runtime(mgr.resolve_auth()));
+    });
+
+    let resolved = done_rx
+        .await
+        .expect("worker thread must not panic")
+        .expect("the next turn adopts the rotation the cancelled one started");
+    assert_eq!(resolved.access_token, "at_1");
+    assert_eq!(*presented.lock().unwrap(), ["rt_0"]);
+    assert_eq!(refresh_token_on_disk(&auth_file), "rt_1");
+}
+
+/// M-1: If persisting a rotated token fails (e.g. read-only directory),
 /// the manager must retain the dirty rotated grant in memory rather than
 /// discarding it, and flush it to disk once write access recovers.
 #[cfg(unix)]

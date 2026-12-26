@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -606,6 +607,37 @@ type ManagerKey = (PathBuf, String, String);
 static MANAGERS: LazyLock<Mutex<HashMap<ManagerKey, Weak<OpenAiOAuthManager>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Runtime that owns every section which spends or persists a single-use
+/// refresh token.  Embedders may drive a request from a runtime they drop as
+/// soon as the caller is cancelled (chassis builds one per call), and dropping
+/// a runtime aborts the tasks spawned on it, so this one lives as long as the
+/// process.
+static REFRESH_RUNTIME: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("openai-oauth-refresh")
+        .enable_all()
+        .build()
+});
+
+/// Runs `task` to completion on [`REFRESH_RUNTIME`], even when the caller
+/// future or the caller's whole runtime is dropped while waiting for it.
+async fn run_detached<T, F>(task: F) -> Result<T, OpenAiCompatError>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let transient =
+        |detail: String| OpenAiCompatError::TransientError(Duration::from_secs(1), detail);
+    let runtime = REFRESH_RUNTIME
+        .as_ref()
+        .map_err(|e| transient(format!("Failed to start the OAuth refresh runtime: {e}")))?;
+    runtime
+        .spawn(task)
+        .await
+        .map_err(|e| transient(format!("OAuth refresh background task failed: {e}")))
+}
+
 #[derive(Clone)]
 struct CachedCredentials {
     creds: StoredOAuthCredentials,
@@ -702,10 +734,14 @@ impl OpenAiOAuthManager {
         // If an earlier rotation succeeded over HTTP but failed to flush to
         // disk, preserve the rotated in-memory grant and retry flushing rather
         // than re-reading the consumed token still sitting on disk.
-        if let Some(dirty_creds) = self.core.resolve_dirty_if_active().await
-            && !dirty_creds.is_expiring(now, ACCESS_TOKEN_REFRESH_SKEW_SECS)
-        {
-            return dirty_creds.to_request_headers();
+        if self.core.dirty_snapshot().is_some() {
+            let core = self.core.clone();
+            let flushed = run_detached(async move { core.resolve_dirty_if_active().await }).await?;
+            if let Some(creds) = flushed
+                && !creds.is_expiring(now, ACCESS_TOKEN_REFRESH_SKEW_SECS)
+            {
+                return creds.to_request_headers();
+            }
         }
 
         let disk_stamp = file_stamp(&self.core.auth_file);
@@ -758,10 +794,10 @@ impl OpenAiOAuthManager {
         refreshed.to_request_headers()
     }
 
-    /// Runs the critical refresh section inside a detached Tokio task so that
-    /// dropping the caller future (e.g. interactive `Esc` cancellation) never
-    /// aborts an in-flight single-use token rotation before its response is
-    /// captured in memory and persisted to disk.
+    /// Runs the critical refresh section on [`REFRESH_RUNTIME`] so that
+    /// dropping the caller future or its runtime (e.g. interactive `Esc`
+    /// cancellation) never aborts an in-flight single-use token rotation
+    /// before its response is captured in memory and persisted to disk.
     async fn refresh_serialized(
         &self,
         observed_access: Option<&str>,
@@ -771,7 +807,7 @@ impl OpenAiOAuthManager {
         let core = self.core.clone();
         let observed_access = observed_access.map(str::to_string);
         let observed_refresh = observed_refresh.map(str::to_string);
-        tokio::spawn(async move {
+        run_detached(async move {
             core.refresh_inner(
                 observed_access.as_deref(),
                 observed_refresh.as_deref(),
@@ -779,13 +815,7 @@ impl OpenAiOAuthManager {
             )
             .await
         })
-        .await
-        .map_err(|e| {
-            OpenAiCompatError::TransientError(
-                Duration::from_secs(1),
-                format!("OAuth refresh background task failed: {e}"),
-            )
-        })?
+        .await?
     }
 }
 
