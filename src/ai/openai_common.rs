@@ -443,6 +443,18 @@ fn is_insufficient_quota(error_text: &str) -> bool {
     }
 }
 
+/// Reads a Unix timestamp in seconds, rounding a fractional one up so that
+/// a wait derived from it does not end early.
+pub fn unix_seconds(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        value
+            .as_f64()
+            .map(f64::ceil)
+            .filter(|secs| (0.0..=i64::MAX as f64).contains(secs))
+            .map(|secs| secs as i64)
+    })
+}
+
 fn parse_usage_limit_reached(
     error_text: &str,
     retry_after_duration: Option<Duration>,
@@ -477,7 +489,7 @@ fn parse_usage_limit_reached(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let resets_at = err.get("resets_at").and_then(Value::as_i64);
+    let resets_at = err.get("resets_at").and_then(unix_seconds);
     let resets_in_seconds = err.get("resets_in_seconds").and_then(Value::as_u64);
     let limit_window_minutes = err.get("limit_window_minutes").and_then(Value::as_u64);
     let message = err.get("message").and_then(Value::as_str);

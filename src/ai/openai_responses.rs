@@ -25,7 +25,7 @@
 use crate::ai::openai_common::{
     NewAssembler, OpenAiCompatError, StreamAssembler, build_bare_http_client,
     build_http_client_with_key, event_json, is_codex_subscription_url, lenient_option,
-    normalize_base_url, post_json_with_fallbacks, stream_protocol_error,
+    normalize_base_url, post_json_with_fallbacks, stream_protocol_error, unix_seconds,
 };
 use crate::ai::openai_oauth::OpenAiOAuthManager;
 use crate::ai::sse::{Flow, SseEvent};
@@ -222,12 +222,22 @@ pub struct ResponsesError {
     pub code: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
-    #[serde(default)]
+    /// Details of a usage limit.  They only refine the wait and the message,
+    /// so one of an unexpected shape is dropped rather than turning a limit
+    /// that clears by itself into a reply that does not parse.
+    #[serde(default, deserialize_with = "lenient_option")]
     pub plan_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_unix_seconds")]
     pub resets_at: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_option")]
     pub limit_window_minutes: Option<u64>,
+}
+
+fn lenient_unix_seconds<'de, D>(deserializer: D) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(unix_seconds(&Value::deserialize(deserializer)?))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2455,6 +2465,39 @@ mod tests {
                 ),
                 "{err:#}"
             );
+        }
+    }
+
+    /// n-4: A usage limit whose details have an unexpected shape is still a
+    /// usage limit, in either form a stream reports it.
+    #[tokio::test]
+    async fn a_usage_limit_with_unexpected_details_is_still_a_usage_limit() {
+        let whole = chrono::Utc::now().timestamp() + 900;
+        let mut reply: Value = serde_json::from_str(MESSAGE).unwrap();
+        reply["status"] = json!("failed");
+        reply["output"] = json!([]);
+        for (sent, expected) in [
+            (json!(whole), Some(whole)),
+            (json!(whole as f64 - 0.5), Some(whole)),
+            (json!("soon"), None),
+        ] {
+            let error = json!({"code": "usage_limit_reached", "message": "window used up",
+                               "resets_at": sent, "limit_window_minutes": 299.5});
+            reply["error"] = error.clone();
+            for body in [
+                stream_of("response.failed", &reply.to_string()),
+                event_stream(&[json!({"type": "error", "error": error})]),
+            ] {
+                let err = generate_streamed(body)
+                    .await
+                    .expect_err("a usage limit fails");
+                let Some(OpenAiCompatError::UsageLimitReached { resets_at, .. }) =
+                    err.downcast_ref::<OpenAiCompatError>()
+                else {
+                    panic!("resets_at {sent}: {err:#}");
+                };
+                assert_eq!(*resets_at, expected, "resets_at {sent}");
+            }
         }
     }
 
