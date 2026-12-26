@@ -183,17 +183,64 @@ pub fn is_event_stream(res: &Response) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
+/// True when a reply does not say what its body is.  The ChatGPT Codex
+/// endpoint streams without a content type.
+pub fn is_unlabelled(res: &Response) -> bool {
+    !res.headers().contains_key(reqwest::header::CONTENT_TYPE)
+}
+
+/// Reads a body up to its first byte that is not whitespace, which tells a
+/// JSON document from an event stream.  Everything read is returned, for
+/// the caller to put in front of the rest.
+pub async fn read_opening(res: &mut Response) -> Result<Vec<u8>, reqwest::Error> {
+    let mut opening = Vec::new();
+    while opening.iter().all(u8::is_ascii_whitespace) {
+        match res.chunk().await? {
+            Some(chunk) => opening.extend_from_slice(&chunk),
+            None => break,
+        }
+    }
+    Ok(opening)
+}
+
+/// True when a body opens like a JSON object or array.  No event stream
+/// does: its lines open with a field name or a colon.
+pub fn opens_document(opening: &[u8]) -> bool {
+    opening
+        .iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_some_and(|byte| matches!(byte, b'{' | b'['))
+}
+
 /// Reads `res` chunk by chunk, handing each complete event to `on_event`
 /// until it returns `Flow::Done` or the body ends.  Stopping at the
 /// terminal event, rather than waiting for the server to close, keeps a
 /// connection the server holds open from stalling the request.
 pub async fn read_events<E>(
+    res: Response,
+    on_event: impl FnMut(SseEvent) -> Result<Flow, E>,
+) -> Result<StreamEnd, ReadError<E>> {
+    read_events_after(Vec::new(), res, on_event).await
+}
+
+/// As `read_events`, for a body whose first bytes, `opening`, have already
+/// been taken from `res`.
+pub async fn read_events_after<E>(
+    opening: Vec<u8>,
     mut res: Response,
     mut on_event: impl FnMut(SseEvent) -> Result<Flow, E>,
 ) -> Result<StreamEnd, ReadError<E>> {
     let mut parser = SseParser::new();
-    while let Some(chunk) = res.chunk().await.map_err(ReadError::Transport)? {
-        for event in parser.push(&chunk).map_err(ReadError::Framing)? {
+    let mut opening = Some(opening).filter(|bytes| !bytes.is_empty());
+    loop {
+        let events = match opening.take() {
+            Some(bytes) => parser.push(&bytes),
+            None => match res.chunk().await.map_err(ReadError::Transport)? {
+                Some(chunk) => parser.push(&chunk),
+                None => break,
+            },
+        };
+        for event in events.map_err(ReadError::Framing)? {
             tracing::trace!(
                 "SSE event {:?} ({} bytes of data)",
                 event.event.as_deref().unwrap_or(""),

@@ -2445,6 +2445,30 @@ mod tests {
         assert_eq!(seen[0]["stream"], true);
     }
 
+    /// The ChatGPT Codex endpoint streams its reply without a content
+    /// type.  The body tells the two kinds apart.
+    #[tokio::test]
+    async fn a_reply_without_a_content_type_is_read_by_its_body() {
+        let labelled = generate_streamed(stream_of("response.completed", MESSAGE))
+            .await
+            .unwrap();
+        for body in [
+            stream_of("response.completed", MESSAGE),
+            format!("\n\n{}", stream_of("response.completed", MESSAGE)),
+            format!(": hello\n\n{}", stream_of("response.completed", MESSAGE)),
+            MESSAGE.to_string(),
+            format!("\n {MESSAGE}"),
+        ] {
+            let (response, seen) = generate(true, vec![(200, "", body.clone())]).await;
+            assert_eq!(
+                serde_json::to_value(response.unwrap()).unwrap(),
+                serde_json::to_value(&labelled).unwrap(),
+                "{body}"
+            );
+            assert_eq!(seen[0]["stream"], true);
+        }
+    }
+
     #[tokio::test]
     async fn an_incomplete_stream_reply_is_truncated() {
         let mut reply: Value = serde_json::from_str(MESSAGE).unwrap();

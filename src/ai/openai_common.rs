@@ -18,7 +18,10 @@
 //! whichever endpoint serves the request; only the request and response
 //! bodies differ.
 
-use crate::ai::sse::{Flow, ReadError, SseEvent, StreamEnd, is_event_stream, read_events};
+use crate::ai::sse::{
+    Flow, ReadError, SseEvent, StreamEnd, is_event_stream, is_unlabelled, opens_document,
+    read_events_after, read_opening,
+};
 use crate::ai::{AiDelta, AiErrorClass, ClassifyAiError, DeltaSink, classify_status_code};
 use crate::settings::ServiceTier;
 use crate::utils::redact_secret;
@@ -651,8 +654,10 @@ fn body_read_error(detail: &str) -> OpenAiCompatError {
 }
 
 /// Reads an event-stream reply and returns the document it rebuilds, as
-/// JSON text for the same decoding a plain reply goes through.
+/// JSON text for the same decoding a plain reply goes through.  `opening`
+/// is what has already been read of the body.
 async fn collect_stream(
+    opening: Vec<u8>,
     res: reqwest::Response,
     new_assembler: NewAssembler,
     on_delta: DeltaSink<'_>,
@@ -665,7 +670,7 @@ async fn collect_stream(
         }
         Ok(flow)
     };
-    match read_events(res, &mut on_event).await {
+    match read_events_after(opening, res, &mut on_event).await {
         Ok(StreamEnd::Terminal) => {}
         Ok(StreamEnd::Eof) if assembler.complete_at_eof() => {
             tracing::debug!(
@@ -710,7 +715,7 @@ async fn post_json_once<T: DeserializeOwned>(
     // Request headers replace default headers of the same name, so an extra
     // authorization header overrides the bearer token.
     let request = client.post(url).headers(headers.clone()).json(body);
-    let res = match request.send().await {
+    let mut res = match request.send().await {
         Ok(res) => res,
         Err(e) => {
             let err_str = redact_secret(&e.to_string());
@@ -724,9 +729,29 @@ async fn post_json_once<T: DeserializeOwned>(
 
     if res.status().is_success() {
         let status = res.status();
-        let streamed = stream.is_some() && is_event_stream(&res);
+        let mut opening = Vec::new();
+        let streamed = if stream.is_none() {
+            false
+        } else if is_unlabelled(&res) {
+            opening = read_opening(&mut res)
+                .await
+                .map_err(|e| body_read_error(&redact_secret(&e.to_string())))?;
+            !opens_document(&opening)
+        } else {
+            is_event_stream(&res)
+        };
         let body_text = match stream {
-            Some(new_assembler) if streamed => collect_stream(res, new_assembler, on_delta).await?,
+            Some(new_assembler) if streamed => {
+                collect_stream(opening, res, new_assembler, on_delta).await?
+            }
+            _ if !opening.is_empty() => {
+                let rest = res
+                    .bytes()
+                    .await
+                    .map_err(|e| body_read_error(&redact_secret(&e.to_string())))?;
+                opening.extend_from_slice(&rest);
+                String::from_utf8_lossy(&opening).into_owned()
+            }
             _ => res
                 .text()
                 .await
@@ -911,7 +936,8 @@ pub(crate) mod tests {
         .await
     }
 
-    /// As serve_replies, with each reply's content type given.
+    /// As serve_replies, with each reply's content type given.  An empty
+    /// one leaves the header out.
     pub(crate) async fn serve_typed_replies(
         replies: Vec<(u16, &'static str, String)>,
     ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
@@ -943,8 +969,12 @@ pub(crate) mod tests {
                     .lock()
                     .unwrap()
                     .push(serde_json::from_str(&request).unwrap());
+                let content_type = match content_type {
+                    "" => String::new(),
+                    media => format!("content-type: {media}\r\n"),
+                };
                 let reply = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\n{content_type}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 sock.write_all(reply.as_bytes()).await.unwrap();
