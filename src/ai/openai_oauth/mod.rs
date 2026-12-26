@@ -703,7 +703,27 @@ struct CachedCredentials {
     creds: StoredOAuthCredentials,
     stamp: Option<FileStamp>,
     dirty: bool,
-    replaced_refresh_token: Option<String>,
+    /// For a dirty entry, the refresh token last read from the credential
+    /// file.  Several rotations can pass before a write succeeds, and the file
+    /// keeps this consumed token all the while.
+    last_disk_refresh_token: Option<String>,
+}
+
+impl CachedCredentials {
+    /// Whether the credential file holds a grant somebody else put there, such
+    /// as a new login, rather than the one this unsaved grant descends from.
+    fn is_superseded_by(&self, disk: &StoredOAuthCredentials) -> bool {
+        disk.refresh_token != self.creds.refresh_token
+            && self.last_disk_refresh_token.as_deref() != Some(disk.refresh_token.as_str())
+    }
+}
+
+/// Whether the directory of `auth_file` is there.  A credential file missing
+/// from an existing directory was removed by a logout, while a missing
+/// directory may be an unmounted one and says nothing about the grant.  Has to
+/// be read before the lock is taken, which creates the directory.
+fn state_dir_exists(auth_file: &Path) -> bool {
+    auth_file.parent().is_some_and(Path::is_dir)
 }
 
 struct RefreshCore {
@@ -903,30 +923,35 @@ impl RefreshCore {
 
         let auth_file = self.auth_file.clone();
         let lock_path = lock_path_for(&auth_file);
-        let to_flush = dirty.creds.clone();
-        let replaced_rt = dirty.replaced_refresh_token.clone();
+        let to_flush = dirty.clone();
 
         enum FlushOutcome {
             Flushed(FileStamp),
             ExternalNewer(StoredOAuthCredentials, FileStamp),
+            SignedOut,
             StillDirty,
         }
 
         let lock_timeout = self.lock_timeout;
         let outcome = tokio::task::spawn_blocking(move || {
+            let had_state_dir = state_dir_exists(&auth_file);
             // A peer holding the lock may be replacing the file right now, so
             // the unsaved grant stays in memory until the next attempt.
             let Ok(lock_file) = acquire_refresh_lock_blocking(&lock_path, lock_timeout) else {
                 return FlushOutcome::StillDirty;
             };
-            if let Ok(Some((disk_creds, disk_stamp))) = read_credentials_blocking(&auth_file)
-                && disk_creds.refresh_token != to_flush.refresh_token
-                && replaced_rt.as_deref() != Some(disk_creds.refresh_token.as_str())
-            {
-                drop(lock_file);
-                return FlushOutcome::ExternalNewer(disk_creds, disk_stamp);
+            match read_credentials_blocking(&auth_file) {
+                Ok(Some((disk_creds, disk_stamp))) if to_flush.is_superseded_by(&disk_creds) => {
+                    drop(lock_file);
+                    return FlushOutcome::ExternalNewer(disk_creds, disk_stamp);
+                }
+                Ok(None) if had_state_dir => {
+                    drop(lock_file);
+                    return FlushOutcome::SignedOut;
+                }
+                _ => {}
             }
-            match write_credentials_atomic_blocking(&auth_file, &to_flush) {
+            match write_credentials_atomic_blocking(&auth_file, &to_flush.creds) {
                 Ok(stamp) => {
                     drop(lock_file);
                     FlushOutcome::Flushed(stamp)
@@ -947,6 +972,10 @@ impl RefreshCore {
             Ok(FlushOutcome::ExternalNewer(disk_creds, disk_stamp)) => {
                 self.store_clean(disk_creds.clone(), disk_stamp);
                 Some(disk_creds)
+            }
+            Ok(FlushOutcome::SignedOut) => {
+                self.clear_cached();
+                None
             }
             Ok(FlushOutcome::StillDirty) | Err(_) => Some(dirty.creds),
         }
@@ -974,17 +1003,29 @@ impl RefreshCore {
             creds,
             stamp: Some(stamp),
             dirty: false,
-            replaced_refresh_token: None,
+            last_disk_refresh_token: None,
         });
     }
 
-    fn store_dirty(&self, creds: StoredOAuthCredentials, replaced_refresh_token: String) {
+    fn clear_cached(&self) {
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn credentials_not_found(&self) -> OpenAiCompatError {
+        OpenAiCompatError::AuthenticationError(format!(
+            "OpenAI subscription OAuth credentials not found at {}. \
+             Run `sashiko auth login` (or `chassis auth login`) first.",
+            self.auth_file.display()
+        ))
+    }
+
+    fn store_dirty(&self, creds: StoredOAuthCredentials, last_disk_refresh_token: Option<String>) {
         let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(CachedCredentials {
             creds,
             stamp: None,
             dirty: true,
-            replaced_refresh_token: Some(replaced_refresh_token),
+            last_disk_refresh_token,
         });
     }
 
@@ -998,7 +1039,7 @@ impl RefreshCore {
                 creds: expected.clone(),
                 stamp: Some(stamp),
                 dirty: false,
-                replaced_refresh_token: None,
+                last_disk_refresh_token: None,
             });
         }
     }
@@ -1016,11 +1057,7 @@ impl RefreshCore {
             .map_err(|e| OpenAiCompatError::AuthenticationError(format!("{e:#}")))?;
 
         let Some((creds, stamp)) = loaded else {
-            return Err(OpenAiCompatError::AuthenticationError(format!(
-                "OpenAI subscription OAuth credentials not found at {}. \
-                 Run `sashiko auth login` (or `chassis auth login`) first.",
-                self.auth_file.display()
-            )));
+            return Err(self.credentials_not_found());
         };
         self.store_clean(creds.clone(), stamp);
         Ok(creds)
@@ -1046,10 +1083,11 @@ impl RefreshCore {
         let lock_path = lock_path_for(&auth_file);
         let lock_timeout = self.lock_timeout;
 
-        let (lock_file, disk_loaded) = tokio::task::spawn_blocking(move || {
+        let (lock_file, disk_loaded, had_state_dir) = tokio::task::spawn_blocking(move || {
+            let had_state_dir = state_dir_exists(&auth_file);
             let lock_file = acquire_refresh_lock_blocking(&lock_path, lock_timeout)?;
             let loaded = read_credentials_blocking(&auth_file)?;
-            Ok::<_, anyhow::Error>((lock_file, loaded))
+            Ok::<_, anyhow::Error>((lock_file, loaded, had_state_dir))
         })
         .await
         .map_err(|e| {
@@ -1060,27 +1098,26 @@ impl RefreshCore {
         })?
         .map_err(|e| OpenAiCompatError::TransientError(Duration::from_secs(2), format!("{e:#}")))?;
 
+        let last_disk_refresh_token = match (&disk_loaded, &dirty_before_lock) {
+            (Some((disk_creds, _)), _) => Some(disk_creds.refresh_token.clone()),
+            (None, Some(dirty)) => dirty.last_disk_refresh_token.clone(),
+            (None, None) => None,
+        };
         let (base_creds, adoptable_from_disk) = match (dirty_before_lock, disk_loaded) {
             (Some(dirty), Some((disk_creds, disk_stamp))) => {
-                let disk_is_stale = disk_creds.refresh_token == dirty.creds.refresh_token
-                    || dirty.replaced_refresh_token.as_deref()
-                        == Some(disk_creds.refresh_token.as_str());
-                if disk_is_stale {
-                    (dirty.creds, None)
-                } else {
+                if dirty.is_superseded_by(&disk_creds) {
                     self.store_clean(disk_creds.clone(), disk_stamp);
                     (disk_creds, Some(disk_stamp))
+                } else {
+                    (dirty.creds, None)
                 }
             }
-            (Some(dirty), None) => (dirty.creds, None),
+            (Some(dirty), None) if !had_state_dir => (dirty.creds, None),
             (None, Some((disk_creds, disk_stamp))) => (disk_creds, Some(disk_stamp)),
-            (None, None) => {
+            (_, None) => {
                 drop(lock_file);
-                return Err(OpenAiCompatError::AuthenticationError(format!(
-                    "OpenAI subscription OAuth credentials not found at {}. \
-                     Run `sashiko auth login` (or `chassis auth login`) first.",
-                    self.auth_file.display()
-                )));
+                self.clear_cached();
+                return Err(self.credentials_not_found());
             }
         };
 
@@ -1152,7 +1189,7 @@ impl RefreshCore {
 
         // Commit rotated single-use credentials to memory BEFORE touching disk
         // so a write error or abrupt teardown never loses the rotated grant.
-        self.store_dirty(updated.clone(), base_creds.refresh_token.clone());
+        self.store_dirty(updated.clone(), last_disk_refresh_token);
 
         let auth_file = self.auth_file.clone();
         let to_write = updated.clone();

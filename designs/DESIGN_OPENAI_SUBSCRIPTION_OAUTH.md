@@ -187,6 +187,11 @@ configuration and CLI wiring in **`chassis`** (`egmnt` route/settings mapping
           atomically (`0600`) via `spawn_blocking`, clear `dirty` on write
           success (or retain in memory and retry flushing on later requests if
           the filesystem failed transiently), and release locks.
+          While a grant stays unsaved, remember the `refresh_token` last read
+          from disk: the file keeps that consumed token however many rotations
+          pass, so only a different one is a newer login to adopt. A credential
+          file missing from an existing directory is a logout and drops the
+          unsaved grant.
         - On `429`, `5xx`, transport error, or uncoded `403` (e.g. Cloudflare /
           proxy block): surface as `RateLimitExceeded` or `TransientError`
           without marking the refresh token dead or corrupting the stored file;

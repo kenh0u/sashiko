@@ -782,6 +782,98 @@ async fn refresh_survives_disk_write_failure_in_memory_and_flushes_on_recovery()
     assert_eq!(flushed_disk.access_token, rotated_jwt);
 }
 
+/// r-1: The file keeps `rt_0` through any number of rotations that cannot be
+/// written.  It must never be taken for a newer grant, while a real login
+/// written by somebody else must be.
+#[cfg(unix)]
+#[tokio::test]
+async fn repeated_rotations_while_unwritable_never_fall_back_to_the_consumed_disk_token() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let auth_file = state_dir.join("openai-oauth.json");
+    save_expired_grant(&auth_file);
+    // Lifetimes inside the proactive refresh window rotate on every call.
+    let (url, presented) = single_use_token_server(60, None).await;
+    let mgr =
+        OpenAiOAuthManager::new_unshared(auth_file.clone(), url, CODEX_OAUTH_CLIENT_ID.to_string())
+            .unwrap();
+
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    for turn in 1..=4 {
+        let auth = mgr.resolve_auth().await.unwrap();
+        assert_eq!(auth.access_token, format!("at_{turn}"));
+        assert_eq!(refresh_token_on_disk(&auth_file), "rt_0");
+    }
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(mgr.resolve_auth().await.unwrap().access_token, "at_5");
+    assert_eq!(refresh_token_on_disk(&auth_file), "rt_5");
+    assert_eq!(
+        *presented.lock().unwrap(),
+        ["rt_0", "rt_1", "rt_2", "rt_3", "rt_4"]
+    );
+
+    std::fs::remove_file(lock_path_for(&auth_file)).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(mgr.resolve_auth().await.unwrap().access_token, "at_6");
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let relogin = StoredOAuthCredentials {
+        version: 1,
+        access_token: "at_relogin".to_string(),
+        refresh_token: "rt_relogin".to_string(),
+        expires_at: Some(now_unix() + 3600),
+        account_id: None,
+        residency: None,
+        last_refresh: None,
+        token_url: None,
+    };
+    write_credentials_atomic_blocking(&auth_file, &relogin).unwrap();
+    assert_eq!(mgr.resolve_auth().await.unwrap().access_token, "at_relogin");
+    assert_eq!(refresh_token_on_disk(&auth_file), "rt_relogin");
+}
+
+/// n-1: A logout also ends a grant that a running process could not save, so
+/// the credential file does not come back.
+#[cfg(unix)]
+#[tokio::test]
+async fn logout_is_not_undone_by_a_process_holding_an_unsaved_grant() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // The next request meets the logout while saving the grant; a 401 meets it
+    // while refreshing the grant.
+    for after_unauthorized in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let auth_file = state_dir.join("openai-oauth.json");
+        save_expired_grant(&auth_file);
+        let (url, _) = single_use_token_server(3600, None).await;
+        let mgr = OpenAiOAuthManager::new_unshared(
+            auth_file.clone(),
+            url,
+            CODEX_OAUTH_CLIENT_ID.to_string(),
+        )
+        .unwrap();
+
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        mgr.resolve_auth().await.unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(logout(&auth_file).await.unwrap());
+
+        let res = if after_unauthorized {
+            mgr.refresh_after_unauthorized("at_1").await
+        } else {
+            mgr.resolve_auth().await
+        };
+        let err = res.unwrap_err();
+        assert!(
+            matches!(&err, OpenAiCompatError::AuthenticationError(msg) if msg.contains("not found")),
+            "{err:?}"
+        );
+        assert!(!auth_file.exists());
+    }
+}
+
 /// m-1 / J-2 & m-8: Bare HTTP 403 on `/oauth/token` (e.g. Cloudflare block) is
 /// transient and must not poison the grant, and a transient 503 during the
 /// 120s proactive skew window falls back to the still-unexpired access token.
