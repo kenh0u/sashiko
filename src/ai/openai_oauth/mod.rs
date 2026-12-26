@@ -40,7 +40,7 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use flows::{
@@ -664,7 +664,11 @@ pub(crate) fn read_credentials_blocking(
 }
 
 type ManagerKey = (PathBuf, String, String);
-static MANAGERS: LazyLock<Mutex<HashMap<ManagerKey, Weak<OpenAiOAuthManager>>>> =
+/// Shared managers, kept for the life of the process.  An embedder may build a
+/// provider for one request and drop it (chassis does), and a manager going
+/// away with it would take along a rotated grant that is not saved yet and the
+/// mutex that keeps a refresh still in flight from being repeated.
+static MANAGERS: LazyLock<Mutex<HashMap<ManagerKey, Arc<OpenAiOAuthManager>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Runtime that owns every section which spends or persists a single-use
@@ -774,12 +778,11 @@ impl OpenAiOAuthManager {
         let canonical = resolve_canonical_auth_path(&auth_file);
         let key = (canonical.clone(), token_url.clone(), client_id.clone());
         let mut map = MANAGERS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
-            return Ok(existing);
+        if let Some(existing) = map.get(&key) {
+            return Ok(existing.clone());
         }
         let manager = Arc::new(Self::new_unshared(canonical, token_url, client_id)?);
-        map.retain(|_, weak| weak.strong_count() > 0);
-        map.insert(key, Arc::downgrade(&manager));
+        map.insert(key, manager.clone());
         Ok(manager)
     }
 

@@ -141,9 +141,12 @@ configuration and CLI wiring in **`chassis`** (`egmnt` route/settings mapping
 
 2. **Two-Level Refresh Serialization (In-Process + Cross-Process `flock` + Compare-and-Adopt):**
    - **Process-wide manager deduplication:** A canonical-path registry
-     (`HashMap<PathBuf, Weak<OpenAiOAuthManager>>`) ensures that multiple
+     (`HashMap<ManagerKey, Arc<OpenAiOAuthManager>>`) ensures that multiple
      `OpenAiResponsesClient` instances in the same process (e.g., different
      models or reasoning efforts in `egmnt`) share one `Arc<OpenAiOAuthManager>`.
+     The registry keeps it for the life of the process: `chassis` builds its
+     providers per request, and a grant that could not be saved yet, or the
+     mutex around a refresh in flight, must not go away with one of them.
    - **Fast path:** When the in-memory cached credential is present, its disk
      `(mtime, len)` matches (so external `auth login` account switches hot-reload
      without daemon restarts), its `access_token` is not within

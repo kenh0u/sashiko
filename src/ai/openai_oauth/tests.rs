@@ -833,6 +833,54 @@ async fn repeated_rotations_while_unwritable_never_fall_back_to_the_consumed_dis
     assert_eq!(refresh_token_on_disk(&auth_file), "rt_relogin");
 }
 
+/// r-1: chassis builds a provider for every request and drops it afterwards,
+/// together with its handle on the manager.  A grant that could not be saved
+/// has to be there for the next request all the same.
+#[cfg(unix)]
+#[tokio::test]
+async fn unsaved_grant_outlives_the_provider_that_obtained_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let auth_file = state_dir.join("openai-oauth.json");
+    save_expired_grant(&auth_file);
+    let (url, presented) = single_use_token_server(3600, None).await;
+
+    let set_mode = move |mode| {
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let worker_auth_file = auth_file.clone();
+    std::thread::spawn(move || {
+        let request = || {
+            block_on_one_shot_runtime(async {
+                OpenAiOAuthManager::shared_with_endpoint(
+                    worker_auth_file.clone(),
+                    url.clone(),
+                    CODEX_OAUTH_CLIENT_ID.to_string(),
+                )
+                .unwrap()
+                .resolve_auth()
+                .await
+                .map(|auth| auth.access_token)
+                .map_err(|e| e.to_string())
+            })
+        };
+        set_mode(0o500);
+        let unsaved = [request(), request()];
+        set_mode(0o700);
+        let _ = done_tx.send((unsaved, request()));
+    });
+
+    let (unsaved, saved) = done_rx.await.expect("worker thread must not panic");
+    let expected = Ok("at_1".to_string());
+    assert_eq!(unsaved, [expected.clone(), expected.clone()]);
+    assert_eq!(saved, expected);
+    assert_eq!(*presented.lock().unwrap(), ["rt_0"]);
+    assert_eq!(refresh_token_on_disk(&auth_file), "rt_1");
+}
+
 /// n-1: A logout also ends a grant that a running process could not save, so
 /// the credential file does not come back.
 #[cfg(unix)]
