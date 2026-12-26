@@ -215,6 +215,8 @@ configuration and CLI wiring in **`chassis`** (`egmnt` route/settings mapping
        parses `plan_type`, `resets_at`, and `limit_window_minutes` into
        `OpenAiCompatError::UsageLimitReached` so embedders can switch to a
        fallback profile immediately or display and sleep until `resets_at`.
+       A `resets_at` that has already passed sets no delay, so the caller's
+       own backoff paces the retries.
 
 ### 3. `max_output_tokens` Handling (Three-Layer Defense)
 

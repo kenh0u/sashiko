@@ -69,6 +69,11 @@ impl OpenAiCompatError {
     /// Builds a [`OpenAiCompatError::UsageLimitReached`] from parsed quota
     /// metadata fields, computing `retry_after` relative to `now_unix` when
     /// `resets_at` or `resets_in_seconds` is provided.
+    ///
+    /// A reset time that has passed while the endpoint still refuses, because
+    /// of clock skew or a window that is slow to reopen, says nothing about
+    /// when to try again.  It yields no `retry_after`, which leaves the pace
+    /// to the caller's backoff.
     pub fn from_usage_limit_fields(
         plan_type: Option<String>,
         resets_at: Option<i64>,
@@ -83,14 +88,12 @@ impl OpenAiCompatError {
                 .filter(|&s| s > 0)
                 .map(|s| now_unix.saturating_add(s as i64))
         });
-        let retry_after = if let Some(ts) = effective_resets_at {
-            let secs = (ts - now_unix).max(1) as u64;
-            Some(Duration::from_secs(secs))
-        } else if let Some(secs) = resets_in_seconds.filter(|&s| s > 0) {
-            Some(Duration::from_secs(secs))
-        } else {
-            header_retry_after
-        };
+        let retry_after = effective_resets_at
+            .and_then(|ts| u64::try_from(ts.saturating_sub(now_unix)).ok())
+            .filter(|&secs| secs > 0)
+            .or(resets_in_seconds.filter(|&secs| secs > 0))
+            .map(Duration::from_secs)
+            .or(header_retry_after.filter(|wait| !wait.is_zero()));
 
         let mut meta = Vec::new();
         if let Some(plan) = plan_type.as_deref().filter(|s| !s.is_empty()) {
@@ -101,7 +104,7 @@ impl OpenAiCompatError {
         }
         if let Some(ts) = effective_resets_at {
             if let Some(dt) = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0) {
-                let wait_secs = (ts - now_unix).max(0);
+                let wait_secs = ts.saturating_sub(now_unix).max(0);
                 meta.push(format!(
                     "resets_at={} (in {}s)",
                     dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -1269,6 +1272,44 @@ pub(crate) mod tests {
                 retry_after: Duration::from_secs(60),
             }
         );
+
+        // r-2: A reset time that has passed is reported but sets no delay.
+        // Taking it for one retried every second for as long as the endpoint
+        // kept refusing.
+        for (resets_at, extra, header, expected) in [
+            (now - 5, None, None, None),
+            (now, None, Some(0), None),
+            (now - 5, None, Some(90), Some(90)),
+            (now - 5, Some(120), Some(90), Some(120)),
+        ] {
+            let err = OpenAiCompatError::from_usage_limit_fields(
+                Some("plus".to_string()),
+                Some(resets_at),
+                extra,
+                None,
+                None,
+                header.map(Duration::from_secs),
+                now,
+            );
+            let OpenAiCompatError::UsageLimitReached {
+                retry_after,
+                resets_at: reported,
+                summary,
+                ..
+            } = &err
+            else {
+                panic!("expected UsageLimitReached, got {err:?}");
+            };
+            assert_eq!(*retry_after, expected.map(Duration::from_secs));
+            assert_eq!(*reported, Some(resets_at));
+            assert!(summary.contains("resets_at="), "{summary}");
+            assert_eq!(
+                err.ai_error_class(),
+                AiErrorClass::RateLimit {
+                    retry_after: Duration::from_secs(expected.unwrap_or(60)),
+                }
+            );
+        }
 
         // spend_limit_reached and usage_not_included are fatal QuotaExhausted.
         for fatal_body in [
