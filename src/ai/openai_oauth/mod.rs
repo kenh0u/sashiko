@@ -1022,6 +1022,23 @@ impl RefreshCore {
         });
     }
 
+    /// Caches a grant read without holding the refresh mutex.  A refresh that
+    /// finished during the read may have left a grant it could not save, and
+    /// the file then still holds the token it consumed, so an unsaved grant
+    /// stays.  The caller meets it when it queues to refresh what it read.
+    fn store_loaded(&self, creds: StoredOAuthCredentials, stamp: FileStamp) {
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|c| c.dirty) {
+            return;
+        }
+        *guard = Some(CachedCredentials {
+            creds,
+            stamp: Some(stamp),
+            dirty: false,
+            last_disk_refresh_token: None,
+        });
+    }
+
     fn clear_cached(&self) {
         *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -1074,7 +1091,7 @@ impl RefreshCore {
         let Some((creds, stamp)) = loaded else {
             return Err(self.credentials_not_found());
         };
-        self.store_clean(creds.clone(), stamp);
+        self.store_loaded(creds.clone(), stamp);
         Ok(creds)
     }
 

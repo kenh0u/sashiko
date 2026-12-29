@@ -940,6 +940,50 @@ async fn repeated_rotations_while_unwritable_never_fall_back_to_the_consumed_dis
     assert_eq!(refresh_token_on_disk(&auth_file), "rt_relogin");
 }
 
+/// s-3: A request may start reading the file just before a refresh ends whose
+/// result cannot be saved.  What it read is the consumed token by then, and
+/// must not replace the unsaved one.
+#[cfg(unix)]
+#[tokio::test]
+async fn disk_read_overtaken_by_an_unsaved_rotation_does_not_replace_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let auth_file = state_dir.join("openai-oauth.json");
+    save_expired_grant(&auth_file);
+    let (url, presented) = single_use_token_server(3600, None).await;
+    let mgr =
+        OpenAiOAuthManager::new_unshared(auth_file.clone(), url, CODEX_OAUTH_CLIENT_ID.to_string())
+            .unwrap();
+    let (overtaken, stamp) = read_credentials_blocking(&auth_file).unwrap().unwrap();
+
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(mgr.resolve_auth().await.unwrap().access_token, "at_1");
+    mgr.core.store_loaded(overtaken.clone(), stamp);
+    // The same through the whole read.
+    mgr.core.load_from_disk().await.unwrap();
+    let unsaved = mgr.core.dirty_snapshot().expect("still to be saved");
+    assert_eq!(unsaved.creds.refresh_token, "rt_1");
+    // The overtaken request goes on to refresh what it read, and adopts.
+    let used = mgr
+        .refresh_serialized(
+            Some(&overtaken.access_token),
+            Some(&overtaken.refresh_token),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(used.refresh_token, "rt_1");
+
+    let next = mgr.refresh_after_unauthorized("at_1").await.unwrap();
+    assert_eq!(next.access_token, "at_2");
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(mgr.resolve_auth().await.unwrap().access_token, "at_2");
+    assert_eq!(refresh_token_on_disk(&auth_file), "rt_2");
+    assert_eq!(*presented.lock().unwrap(), ["rt_0", "rt_1"]);
+}
+
 /// r-1: chassis builds a provider for every request and drops it afterwards,
 /// together with its handle on the manager.  A grant that could not be saved
 /// has to be there for the next request all the same.
