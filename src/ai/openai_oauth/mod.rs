@@ -42,6 +42,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::OwnedMutexGuard;
 
 pub use flows::{
     BrowserLoginOptions, DeviceCodePrompt, DeviceLoginOptions, LoginMethod, OAuthLoginOutcome,
@@ -737,7 +738,10 @@ struct RefreshCore {
     http: Client,
     cached: Mutex<Option<CachedCredentials>>,
     dead_refresh_fingerprints: Mutex<HashSet<String>>,
-    refresh_mutex: tokio::sync::Mutex<()>,
+    /// Held by whoever refreshes or saves the grant.  Callers queue for it
+    /// themselves and move the guard into the detached section, so one that is
+    /// cancelled while queueing leaves the queue.
+    refresh_mutex: Arc<tokio::sync::Mutex<()>>,
     lock_timeout: Duration,
 }
 
@@ -809,7 +813,7 @@ impl OpenAiOAuthManager {
                 http,
                 cached: Mutex::new(None),
                 dead_refresh_fingerprints: Mutex::new(HashSet::new()),
-                refresh_mutex: tokio::sync::Mutex::new(()),
+                refresh_mutex: Arc::new(tokio::sync::Mutex::new(())),
                 lock_timeout,
             }),
         })
@@ -830,7 +834,9 @@ impl OpenAiOAuthManager {
         // than re-reading the consumed token still sitting on disk.
         if self.core.dirty_snapshot().is_some() {
             let core = self.core.clone();
-            let flushed = run_detached(async move { core.resolve_dirty_if_active().await }).await?;
+            let in_proc = core.refresh_mutex.clone().lock_owned().await;
+            let flushed =
+                run_detached(async move { core.resolve_dirty_if_active(in_proc).await }).await?;
             if let Some(creds) = flushed
                 && !creds.is_expiring(now, ACCESS_TOKEN_REFRESH_SKEW_SECS)
             {
@@ -892,6 +898,9 @@ impl OpenAiOAuthManager {
     /// dropping the caller future or its runtime (e.g. interactive `Esc`
     /// cancellation) never aborts an in-flight single-use token rotation
     /// before its response is captured in memory and persisted to disk.
+    /// Waiting for the turn to refresh stays with the caller: a queued refresh
+    /// has spent nothing yet, and one left behind by every cancelled caller
+    /// would keep the next one waiting for all of them.
     async fn refresh_serialized(
         &self,
         observed_access: Option<&str>,
@@ -901,8 +910,10 @@ impl OpenAiOAuthManager {
         let core = self.core.clone();
         let observed_access = observed_access.map(str::to_string);
         let observed_refresh = observed_refresh.map(str::to_string);
+        let in_proc = core.refresh_mutex.clone().lock_owned().await;
         run_detached(async move {
             core.refresh_inner(
+                in_proc,
                 observed_access.as_deref(),
                 observed_refresh.as_deref(),
                 force_unauthorized,
@@ -919,9 +930,10 @@ impl RefreshCore {
         guard.as_ref().filter(|c| c.dirty).cloned()
     }
 
-    async fn resolve_dirty_if_active(&self) -> Option<StoredOAuthCredentials> {
-        self.dirty_snapshot()?;
-        let _in_proc = self.refresh_mutex.lock().await;
+    async fn resolve_dirty_if_active(
+        &self,
+        _in_proc: OwnedMutexGuard<()>,
+    ) -> Option<StoredOAuthCredentials> {
         let dirty = self.dirty_snapshot()?;
 
         let auth_file = self.auth_file.clone();
@@ -1068,11 +1080,11 @@ impl RefreshCore {
 
     async fn refresh_inner(
         &self,
+        _in_proc: OwnedMutexGuard<()>,
         observed_access: Option<&str>,
         observed_refresh: Option<&str>,
         force_unauthorized: bool,
     ) -> Result<StoredOAuthCredentials, OpenAiCompatError> {
-        let _in_proc = self.refresh_mutex.lock().await;
         let now = now_unix();
 
         // In-process singleflight: adopt if an earlier task in this process

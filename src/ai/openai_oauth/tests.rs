@@ -610,6 +610,113 @@ async fn mid_refresh_caller_runtime_teardown_persists_rotated_single_use_token()
     assert_eq!(refresh_token_on_disk(&auth_file), "rt_1");
 }
 
+/// s-1: Only the refresh that has been sent outlives an `Esc`.  The callers
+/// cancelled while queueing behind it must not each spend a request timeout of
+/// an unresponsive server before the next turn gets its answer.
+#[tokio::test]
+async fn cancelled_waiters_do_not_queue_requests_ahead_of_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("openai-oauth.json");
+    save_expired_grant(&auth_file);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let give_up = Arc::new(tokio::sync::Semaphore::new(0));
+    tokio::spawn({
+        let (requests, sent, give_up) = (requests.clone(), sent.clone(), give_up.clone());
+        async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                read_http_request(&mut sock).await;
+                requests.fetch_add(1, Ordering::SeqCst);
+                sent.notify_one();
+                // Stands in for the request timeout.
+                let _ = give_up.acquire().await.unwrap();
+                write_json_reply(&mut sock, 503, &json!({})).await;
+            }
+        }
+    });
+    let mgr =
+        OpenAiOAuthManager::new_unshared(auth_file.clone(), url, CODEX_OAUTH_CLIENT_ID.to_string())
+            .unwrap();
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        block_on_one_shot_runtime(async {
+            tokio::select! {
+                _ = sent.notified() => {}
+                res = mgr.resolve_auth() => panic!("refresh answered too early: {res:?}"),
+            }
+        });
+        for _ in 0..3 {
+            block_on_one_shot_runtime(async {
+                tokio::time::timeout(Duration::from_millis(100), mgr.resolve_auth())
+                    .await
+                    .expect_err("the first refresh is still running");
+            });
+        }
+        let next_turn = block_on_one_shot_runtime(async {
+            let mut next_turn = std::pin::pin!(mgr.resolve_auth());
+            tokio::time::timeout(Duration::from_millis(100), &mut next_turn)
+                .await
+                .expect_err("the first refresh is still running");
+            give_up.add_permits(1);
+            next_turn.await
+        });
+        let _ = done_tx.send(next_turn);
+    });
+
+    let err = done_rx
+        .await
+        .expect("worker thread must not panic")
+        .unwrap_err();
+    assert!(
+        matches!(&err, OpenAiCompatError::TransientError(..)),
+        "{err:?}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "the refresh already sent and the one of the next turn"
+    );
+    assert_eq!(refresh_token_on_disk(&auth_file), "rt_0");
+}
+
+/// s-1: Saving a grant left in memory queues for the same turn, and each
+/// attempt may wait out the file lock.
+#[tokio::test]
+async fn cancelled_waiters_leave_the_queue_with_and_without_an_unsaved_grant() {
+    for unsaved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("openai-oauth.json");
+        save_expired_grant(&auth_file);
+        let mgr = OpenAiOAuthManager::new_unshared(
+            auth_file.clone(),
+            "http://127.0.0.1:9/oauth/token".to_string(),
+            CODEX_OAUTH_CLIENT_ID.to_string(),
+        )
+        .unwrap();
+        if unsaved {
+            let (creds, _) = read_credentials_blocking(&auth_file).unwrap().unwrap();
+            mgr.core.store_dirty(creds, Some("rt_0".to_string()));
+        }
+
+        let running = mgr.core.refresh_mutex.lock().await;
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_millis(50), mgr.resolve_auth())
+                .await
+                .expect_err("another refresh is running");
+        }
+        // The mutex is fair: with a waiter left, it would pass straight on.
+        drop(running);
+        assert!(
+            mgr.core.refresh_mutex.try_lock().is_ok(),
+            "a cancelled caller is still queued (unsaved grant: {unsaved})"
+        );
+    }
+}
+
 fn manager_with_lock_timeout(
     auth_file: &Path,
     token_url: &str,
